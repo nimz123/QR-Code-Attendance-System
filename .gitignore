@@ -9,3 +9,7 @@ coverage/
 
 /src/generated/prisma
 prisma/dev.db
+
+models/
+
+models/arcface.onnx

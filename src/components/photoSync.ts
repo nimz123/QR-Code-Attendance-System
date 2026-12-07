@@ -2,7 +2,8 @@ export const TEACHER_LIST_KEYS = [
   "registered_teachers",
   "teachers",
   "admin_teachers",
-  "teachers_list"
+  "teachers_list",
+  "teacher_accounts"
 ];
 
 export const STUDENT_LIST_KEYS = [
@@ -11,6 +12,10 @@ export const STUDENT_LIST_KEYS = [
   "students",
   "registered_students"
 ];
+
+const TEACHER_PHOTOS_MAP_KEY = "teacher_photos_map";
+const STUDENT_PHOTOS_MAP_KEY = "student_photos_map";
+const SESSION_USER_KEYS = ["user", "authUser", "current_user"];
 
 export function cleanPhotoUrl(val: unknown): string {
   try {
@@ -65,51 +70,143 @@ export function compressImageFile(file: File, size = 180, quality = 0.55): Promi
   });
 }
 
-export function saveTeacherPhotoGlobal(profile: any, photoUrl: string): string {
-  if (typeof window === "undefined") return "";
-  const clean = cleanPhotoUrl(photoUrl) || readTeacherPhotoGlobal(profile);
-  if (!clean) return "";
-
-  const idKey = String(profile?.id || "lorenzo").trim().toLowerCase();
-  const emailKey = String(profile?.email || "lorenzo@edu.com").trim().toLowerCase();
-  const nameKey = String(profile?.name || profile?.username || "lorenzo birao")
+function normalizePersonName(raw: unknown): string {
+  return String(raw || "")
     .replace(/^Teacher\s+/i, "")
+    .replace(/\s+/g, " ")
     .trim()
     .toLowerCase();
+}
 
-  for (const key of [
-    "teacher_photo_latest",
-    idKey ? `teacher_photo_${idKey}` : "",
-    emailKey ? `teacher_photo_${emailKey}` : "",
-    nameKey ? `teacher_photo_${nameKey}` : ""
-  ]) {
-    if (!key) continue;
+function safeSetStorage(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {}
+}
+
+function syncSessionUserPhoto(
+  expectedRole: "teacher" | "student",
+  matchesIdentity: (existing: any) => boolean,
+  cleanPhoto: string
+): void {
+  if (typeof window === "undefined") return;
+  for (const key of SESSION_USER_KEYS) {
     try {
-      localStorage.setItem(key, clean);
+      const raw = localStorage.getItem(key);
+      if (!raw) continue;
+      const existing = JSON.parse(raw);
+      if (!existing || typeof existing !== "object") continue;
+      if (String(existing?.role || "").toLowerCase() === expectedRole && matchesIdentity(existing)) {
+        safeSetStorage(
+          key,
+          JSON.stringify({
+            ...existing,
+            photoUrl: cleanPhoto,
+            avatar: cleanPhoto,
+            photo: cleanPhoto
+          })
+        );
+      }
+    } catch {}
+  }
+}
+
+function getTeacherIdentity(obj: any) {
+  const id = String(obj?.id || obj?.teacherId || "").trim().toLowerCase();
+  const email = String(obj?.email || obj?.teacherEmail || "").trim().toLowerCase();
+  const name = normalizePersonName(obj?.name || obj?.teacherName || obj?.fullName);
+  const username = normalizePersonName(obj?.username);
+  return { id, email, name, username };
+}
+
+function isSameTeacherIdentity(
+  a: { id: string; email: string; name: string; username: string },
+  b: { id: string; email: string; name: string; username: string }
+): boolean {
+  if (a.id && b.id) {
+    return a.id === b.id;
+  }
+  if (a.id || b.id) {
+    return false;
+  }
+  if (a.email && b.email) {
+    return a.email === b.email;
+  }
+  const aLabel = a.name || a.username;
+  const bLabel = b.name || b.username;
+  return Boolean(aLabel && bLabel && aLabel === bLabel);
+}
+
+function getTeacherCandidateKeys(ident: {
+  id: string;
+  email: string;
+  name: string;
+  username: string;
+}): string[] {
+  return Array.from(
+    new Set([ident.id, ident.email, ident.name, ident.username].filter((k): k is string => Boolean(k)))
+  );
+}
+
+export function clearTeacherPhotoCache(teacher?: any): void {
+  if (typeof window === "undefined" || !teacher || typeof teacher !== "object") return;
+  const ident = getTeacherIdentity(teacher);
+  const candidateKeys = getTeacherCandidateKeys(ident);
+  if (candidateKeys.length === 0) return;
+
+  for (const k of candidateKeys) {
+    try {
+      localStorage.removeItem(`teacher_photo_${k}`);
     } catch {}
   }
 
   try {
-    const rawUser = localStorage.getItem("user");
-    const existing = rawUser ? JSON.parse(rawUser) : {};
-    const isSameUser =
-      !existing?.role ||
-      existing?.role === "teacher" ||
-      String(existing?.id || "").toLowerCase() === idKey ||
-      String(existing?.email || "").toLowerCase() === emailKey;
-
-    if (isSameUser) {
-      localStorage.setItem(
-        "user",
-        JSON.stringify({
-          ...existing,
-          ...profile,
-          photoUrl: clean,
-          avatar: clean
-        })
-      );
+    const mapRaw = localStorage.getItem(TEACHER_PHOTOS_MAP_KEY);
+    if (mapRaw) {
+      const parsedMap = JSON.parse(mapRaw);
+      if (parsedMap && typeof parsedMap === "object") {
+        const nextMap = { ...parsedMap };
+        for (const k of candidateKeys) {
+          delete nextMap[k];
+        }
+        safeSetStorage(TEACHER_PHOTOS_MAP_KEY, JSON.stringify(nextMap));
+      }
     }
   } catch {}
+}
+
+export function saveTeacherPhotoGlobal(profile: any, photoUrl: string): string {
+  if (typeof window === "undefined") return "";
+  const clean = cleanPhotoUrl(photoUrl);
+  const ident = getTeacherIdentity(profile);
+  const candidateKeys = getTeacherCandidateKeys(ident);
+
+  if (candidateKeys.length === 0) return "";
+
+  if (!clean) {
+    clearTeacherPhotoCache(profile);
+    return "";
+  }
+
+  for (const k of candidateKeys) {
+    safeSetStorage(`teacher_photo_${k}`, clean);
+  }
+
+  try {
+    const mapRaw = localStorage.getItem(TEACHER_PHOTOS_MAP_KEY);
+    const parsedMap = mapRaw ? JSON.parse(mapRaw) : {};
+    const nextMap = parsedMap && typeof parsedMap === "object" ? { ...parsedMap } : {};
+    for (const k of candidateKeys) {
+      nextMap[k] = clean;
+    }
+    safeSetStorage(TEACHER_PHOTOS_MAP_KEY, JSON.stringify(nextMap));
+  } catch {}
+
+  syncSessionUserPhoto(
+    "teacher",
+    (existing) => isSameTeacherIdentity(ident, getTeacherIdentity(existing)),
+    clean
+  );
 
   for (const listKey of TEACHER_LIST_KEYS) {
     try {
@@ -120,87 +217,94 @@ export function saveTeacherPhotoGlobal(profile: any, photoUrl: string): string {
 
       const updated = list.map((item: any) => {
         if (!item || typeof item !== "object") return item;
-        const iId = String(item?.id || "").trim().toLowerCase();
-        const iEmail = String(item?.email || "").trim().toLowerCase();
-        const iName = String(item?.name || item?.username || "")
-          .replace(/^Teacher\s+/i, "")
-          .trim()
-          .toLowerCase();
-
-        const match =
-          (idKey && iId && idKey === iId) ||
-          (emailKey && iEmail && emailKey === iEmail) ||
-          (nameKey && iName && nameKey === iName);
-
-        return match ? { ...item, photoUrl: clean, avatar: clean } : item;
+        const itemIdent = getTeacherIdentity(item);
+        return isSameTeacherIdentity(ident, itemIdent)
+          ? { ...item, photoUrl: clean, avatar: clean, photo: clean }
+          : item;
       });
 
-      localStorage.setItem(listKey, JSON.stringify(updated));
+      safeSetStorage(listKey, JSON.stringify(updated));
     } catch {}
   }
 
   try {
+    const assignedRaw = localStorage.getItem("admin_assigned_teacher_students");
+    if (assignedRaw) {
+      const assignedList = JSON.parse(assignedRaw);
+      if (Array.isArray(assignedList)) {
+        const updatedAssigned = assignedList.map((row: any) => {
+          if (!row || typeof row !== "object") return row;
+          const rowIdent = getTeacherIdentity({
+            id: row?.teacherId,
+            name: row?.teacherName,
+            email: row?.teacherEmail
+          });
+          return isSameTeacherIdentity(ident, rowIdent)
+            ? {
+                ...row,
+                teacherPhotoUrl: clean,
+                teacherAvatar: clean,
+                teacherPhoto: clean
+              }
+            : row;
+        });
+        safeSetStorage("admin_assigned_teacher_students", JSON.stringify(updatedAssigned));
+      }
+    }
+  } catch {}
+
+  try {
     window.dispatchEvent(
       new CustomEvent("teacher-profile-updated", {
-        detail: { id: profile?.id, name: profile?.name, email: profile?.email, photoUrl: clean }
+        detail: {
+          id: profile?.id || profile?.teacherId,
+          name: profile?.name || profile?.teacherName,
+          username: profile?.username,
+          email: profile?.email,
+          photoUrl: clean
+        }
       })
     );
-    window.dispatchEvent(new Event("storage"));
   } catch {}
 
   return clean;
 }
 
 export function readTeacherPhotoGlobal(teacher?: any): string {
-  if (typeof window === "undefined") return cleanPhotoUrl(teacher?.photoUrl || teacher?.avatar);
+  const directPhoto = cleanPhotoUrl(
+    teacher?.photoUrl ??
+      teacher?.photo ??
+      teacher?.avatar ??
+      teacher?.teacherPhotoUrl ??
+      teacher?.teacherPhoto ??
+      teacher?.teacherAvatar
+  );
 
-  const targetId = String(teacher?.id || "").trim().toLowerCase();
-  const targetEmail = String(teacher?.email || "").trim().toLowerCase();
-  const targetName = String(teacher?.name || teacher?.username || "")
-    .replace(/^Teacher\s+/i, "")
-    .trim()
-    .toLowerCase();
+  if (directPhoto) return directPhoto;
 
-  for (const k of [
-    targetId ? `teacher_photo_${targetId}` : "",
-    targetEmail ? `teacher_photo_${targetEmail}` : "",
-    targetName ? `teacher_photo_${targetName}` : "",
-    "teacher_photo_lorenzo",
-    "teacher_photo_lorenzo@edu.com",
-    "teacher_photo_lorenzo birao",
-    "teacher_photo_latest"
-  ]) {
-    if (!k) continue;
+  if (typeof window === "undefined" || !teacher || typeof teacher !== "object") {
+    return "";
+  }
+
+  const ident = getTeacherIdentity(teacher);
+  const candidateKeys = getTeacherCandidateKeys(ident);
+  if (candidateKeys.length === 0) return "";
+
+  for (const k of candidateKeys) {
     try {
-      const val = cleanPhotoUrl(localStorage.getItem(k));
-      if (val) return val;
+      const directKeyVal = cleanPhotoUrl(localStorage.getItem(`teacher_photo_${k}`));
+      if (directKeyVal) return directKeyVal;
     } catch {}
   }
 
   try {
-    for (const storageKey of ["user", "authUser"]) {
-      const raw = localStorage.getItem(storageKey);
-      if (!raw) continue;
-      const parsed = JSON.parse(raw);
-      const candidates = [parsed?.user, parsed?.teacher, parsed];
-      for (const c of candidates) {
-        if (!c || typeof c !== "object") continue;
-        const cId = String(c?.id || "").trim().toLowerCase();
-        const cEmail = String(c?.email || "").trim().toLowerCase();
-        const cName = String(c?.name || c?.username || "")
-          .replace(/^Teacher\s+/i, "")
-          .trim()
-          .toLowerCase();
-
-        const match =
-          (targetId && cId && targetId === cId) ||
-          (targetEmail && cEmail && targetEmail === cEmail) ||
-          (targetName && cName && (targetName === cName || cName.includes(targetName) || targetName.includes(cName))) ||
-          (!teacher && (c?.role === "teacher" || cName.includes("lorenzo")));
-
-        if (match) {
-          const p = cleanPhotoUrl(c?.photoUrl || c?.avatar || c?.photo);
-          if (p) return p;
+    const mapRaw = localStorage.getItem(TEACHER_PHOTOS_MAP_KEY);
+    if (mapRaw) {
+      const parsedMap = JSON.parse(mapRaw);
+      if (parsedMap && typeof parsedMap === "object") {
+        for (const k of candidateKeys) {
+          const mapVal = cleanPhotoUrl(parsedMap[k]);
+          if (mapVal) return mapVal;
         }
       }
     }
@@ -214,67 +318,106 @@ export function readTeacherPhotoGlobal(teacher?: any): string {
       if (!Array.isArray(list)) continue;
       for (const item of list) {
         if (!item || typeof item !== "object") continue;
-        const iId = String(item?.id || "").trim().toLowerCase();
-        const iEmail = String(item?.email || "").trim().toLowerCase();
-        const iName = String(item?.name || item?.username || "")
-          .replace(/^Teacher\s+/i, "")
-          .trim()
-          .toLowerCase();
-
-        const match =
-          (targetId && iId && targetId === iId) ||
-          (targetEmail && iEmail && targetEmail === iEmail) ||
-          (targetName && iName && (targetName === iName || iName.includes(targetName) || targetName.includes(iName)));
-
-        if (match) {
-          const p = cleanPhotoUrl(item?.photoUrl || item?.avatar || item?.photo);
+        if (isSameTeacherIdentity(ident, getTeacherIdentity(item))) {
+          const p = cleanPhotoUrl(item?.photoUrl ?? item?.photo ?? item?.avatar);
           if (p) return p;
         }
       }
     } catch {}
   }
 
-  return cleanPhotoUrl(teacher?.photoUrl || teacher?.avatar || teacher?.photo);
+  for (const key of SESSION_USER_KEYS) {
+    try {
+      const rawUser = localStorage.getItem(key);
+      if (!rawUser) continue;
+      const parsedUser = JSON.parse(rawUser);
+      if (String(parsedUser?.role || "").toLowerCase() === "teacher") {
+        if (isSameTeacherIdentity(ident, getTeacherIdentity(parsedUser))) {
+          const p = cleanPhotoUrl(parsedUser?.photoUrl ?? parsedUser?.photo ?? parsedUser?.avatar);
+          if (p) return p;
+        }
+      }
+    } catch {}
+  }
+
+  return "";
+}
+
+function getStudentIdentity(obj: any) {
+  const studentNo = String(obj?.studentId || "").trim().toLowerCase();
+  const recordId = String(obj?.id || "").trim().toLowerCase();
+  const id = studentNo || recordId;
+  const name = normalizePersonName(obj?.name || obj?.studentName || obj?.fullName);
+  const username = normalizePersonName(obj?.username);
+  return { id, studentNo, recordId, name, username };
+}
+
+function isSameStudentIdentity(
+  a: { id: string; studentNo?: string; recordId?: string; name: string; username: string },
+  b: { id: string; studentNo?: string; recordId?: string; name: string; username: string }
+): boolean {
+  const aIds = new Set([a.id, a.studentNo, a.recordId].filter((k): k is string => Boolean(k)));
+  const bIds = new Set([b.id, b.studentNo, b.recordId].filter((k): k is string => Boolean(k)));
+
+  if (aIds.size > 0 && bIds.size > 0) {
+    for (const x of aIds) {
+      if (bIds.has(x)) return true;
+    }
+    return false;
+  }
+  if (aIds.size > 0 || bIds.size > 0) {
+    return false;
+  }
+  const aLabel = a.name || a.username;
+  const bLabel = b.name || b.username;
+  return Boolean(aLabel && bLabel && aLabel === bLabel);
+}
+
+function getStudentCandidateKeys(ident: {
+  id: string;
+  studentNo?: string;
+  recordId?: string;
+  name: string;
+  username: string;
+}): string[] {
+  return Array.from(
+    new Set(
+      [ident.id, ident.studentNo, ident.recordId, ident.name, ident.username].filter(
+        (k): k is string => Boolean(k)
+      )
+    )
+  );
 }
 
 export function saveStudentPhotoGlobal(student: any, photoUrl: string): string {
   if (typeof window === "undefined") return "";
-  const clean = cleanPhotoUrl(photoUrl) || readStudentPhotoGlobal(student);
-  if (!clean) return "";
+  const clean = cleanPhotoUrl(photoUrl);
+  const ident = getStudentIdentity(student);
+  const candidateKeys = getStudentCandidateKeys(ident);
 
-  const idKey = String(student?.id || student?.studentId || "").trim().toLowerCase();
-  const nameKey = String(student?.name || student?.username || "").trim().toLowerCase();
+  if (candidateKeys.length === 0 || !clean) return "";
 
-  for (const k of [
-    idKey ? `student_photo_${idKey}` : "",
-    nameKey ? `student_photo_${nameKey}` : "",
-    "student_photo_latest"
-  ]) {
-    if (!k) continue;
-    try {
-      localStorage.setItem(k, clean);
-    } catch {}
+  for (const k of candidateKeys) {
+    safeSetStorage(`student_photo_${k}`, clean);
   }
 
   try {
-    const rawUser = localStorage.getItem("user");
-    if (rawUser) {
-      const existing = JSON.parse(rawUser);
-      const eId = String(existing?.id || existing?.studentId || "").trim().toLowerCase();
-      if (existing?.role === "student" || (idKey && eId === idKey)) {
-        localStorage.setItem(
-          "user",
-          JSON.stringify({
-            ...existing,
-            photoUrl: clean,
-            avatar: clean
-          })
-        );
-      }
+    const mapRaw = localStorage.getItem(STUDENT_PHOTOS_MAP_KEY);
+    const parsedMap = mapRaw ? JSON.parse(mapRaw) : {};
+    const nextMap = parsedMap && typeof parsedMap === "object" ? { ...parsedMap } : {};
+    for (const k of candidateKeys) {
+      nextMap[k] = clean;
     }
+    safeSetStorage(STUDENT_PHOTOS_MAP_KEY, JSON.stringify(nextMap));
   } catch {}
 
-  for (const listKey of STUDENT_LIST_KEYS) {
+  syncSessionUserPhoto(
+    "student",
+    (existing) => isSameStudentIdentity(ident, getStudentIdentity(existing)),
+    clean
+  );
+
+  for (const listKey of [...STUDENT_LIST_KEYS, "admin_assigned_teacher_students"]) {
     try {
       const raw = localStorage.getItem(listKey);
       if (!raw) continue;
@@ -283,13 +426,18 @@ export function saveStudentPhotoGlobal(student: any, photoUrl: string): string {
 
       const updated = list.map((item: any) => {
         if (!item || typeof item !== "object") return item;
-        const iId = String(item?.id || item?.studentId || "").trim().toLowerCase();
-        const iName = String(item?.name || item?.username || "").trim().toLowerCase();
-        const match = (idKey && iId && idKey === iId) || (nameKey && iName && nameKey === iName);
-        return match ? { ...item, photoUrl: clean, avatar: clean } : item;
+        const itemIdent = getStudentIdentity({
+          id: item?.id,
+          studentId: item?.studentId,
+          name: item?.studentName || item?.name || item?.fullName,
+          username: item?.username
+        });
+        return isSameStudentIdentity(ident, itemIdent)
+          ? { ...item, photoUrl: clean, avatar: clean }
+          : item;
       });
 
-      localStorage.setItem(listKey, JSON.stringify(updated));
+      safeSetStorage(listKey, JSON.stringify(updated));
     } catch {}
   }
 
@@ -299,30 +447,44 @@ export function saveStudentPhotoGlobal(student: any, photoUrl: string): string {
         detail: { id: student?.id || student?.studentId, name: student?.name, photoUrl: clean }
       })
     );
-    window.dispatchEvent(new Event("storage"));
   } catch {}
 
   return clean;
 }
 
 export function readStudentPhotoGlobal(student?: any): string {
-  if (typeof window === "undefined") return cleanPhotoUrl(student?.photoUrl || student?.avatar);
+  const directPhoto = cleanPhotoUrl(student?.photoUrl ?? student?.avatar);
+  if (directPhoto) return directPhoto;
 
-  const targetId = String(student?.id || student?.studentId || "").trim().toLowerCase();
-  const targetName = String(student?.name || student?.username || "").trim().toLowerCase();
+  if (typeof window === "undefined" || !student || typeof student !== "object") {
+    return "";
+  }
 
-  for (const k of [
-    targetId ? `student_photo_${targetId}` : "",
-    targetName ? `student_photo_${targetName}` : ""
-  ]) {
-    if (!k) continue;
+  const ident = getStudentIdentity(student);
+  const candidateKeys = getStudentCandidateKeys(ident);
+  if (candidateKeys.length === 0) return "";
+
+  for (const k of candidateKeys) {
     try {
-      const val = cleanPhotoUrl(localStorage.getItem(k));
+      const val = cleanPhotoUrl(localStorage.getItem(`student_photo_${k}`));
       if (val) return val;
     } catch {}
   }
 
-  for (const listKey of STUDENT_LIST_KEYS) {
+  try {
+    const mapRaw = localStorage.getItem(STUDENT_PHOTOS_MAP_KEY);
+    if (mapRaw) {
+      const parsedMap = JSON.parse(mapRaw);
+      if (parsedMap && typeof parsedMap === "object") {
+        for (const k of candidateKeys) {
+          const val = cleanPhotoUrl(parsedMap[k]);
+          if (val) return val;
+        }
+      }
+    }
+  } catch {}
+
+  for (const listKey of [...STUDENT_LIST_KEYS, "admin_assigned_teacher_students"]) {
     try {
       const raw = localStorage.getItem(listKey);
       if (!raw) continue;
@@ -330,15 +492,33 @@ export function readStudentPhotoGlobal(student?: any): string {
       if (!Array.isArray(list)) continue;
       for (const item of list) {
         if (!item || typeof item !== "object") continue;
-        const iId = String(item?.id || item?.studentId || "").trim().toLowerCase();
-        const iName = String(item?.name || item?.username || "").trim().toLowerCase();
-        if ((targetId && iId && targetId === iId) || (targetName && iName && targetName === iName)) {
-          const p = cleanPhotoUrl(item?.photoUrl || item?.avatar || item?.photo);
+        const itemIdent = getStudentIdentity({
+          id: item?.id,
+          studentId: item?.studentId,
+          name: item?.studentName || item?.name || item?.fullName,
+          username: item?.username
+        });
+        if (isSameStudentIdentity(ident, itemIdent)) {
+          const p = cleanPhotoUrl(item?.photoUrl ?? item?.avatar);
           if (p) return p;
         }
       }
     } catch {}
   }
 
-  return cleanPhotoUrl(student?.photoUrl || student?.avatar || student?.photo);
+  for (const key of SESSION_USER_KEYS) {
+    try {
+      const rawUser = localStorage.getItem(key);
+      if (!rawUser) continue;
+      const parsedUser = JSON.parse(rawUser);
+      if (String(parsedUser?.role || "").toLowerCase() === "student") {
+        if (isSameStudentIdentity(ident, getStudentIdentity(parsedUser))) {
+          const p = cleanPhotoUrl(parsedUser?.photoUrl ?? parsedUser?.avatar);
+          if (p) return p;
+        }
+      }
+    } catch {}
+  }
+
+  return "";
 }
