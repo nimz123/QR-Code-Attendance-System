@@ -2325,6 +2325,22 @@ app.delete('/api/attendance/logs/clear', verifyToken, (req: any, res) => {
   }
 });
 
+// ==========================================
+// SERVE BUILT FRONTEND (VITE DIST)
+// ==========================================
+const distDir = path.join(process.cwd(), 'dist');
+if (fs.existsSync(distDir)) {
+  app.use(express.static(distDir));
+  app.get('*', (req, res, next) => {
+    if (req.path.startsWith('/api')) return next();
+    const indexFile = path.join(distDir, 'index.html');
+    if (fs.existsSync(indexFile)) {
+      return res.sendFile(indexFile);
+    }
+    return next();
+  });
+}
+
 app.use((err: any, _req: any, res: any, _next: any) => {
   console.error('Unhandled server error:', err);
   return res.status(500).json({ success: false, error: 'Internal server error' });
