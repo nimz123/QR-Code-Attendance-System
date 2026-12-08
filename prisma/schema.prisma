@@ -12,6 +12,7 @@ enum FaceVerificationStatus {
   REGISTERED
   VERIFIED
   RESET_REQUIRED
+  DISABLED
 }
 
 model Teacher {
@@ -58,14 +59,14 @@ model Section {
   id                     String             @id @default(uuid())
   name                   String
   subjectId              String?
-  subject                Subject?           @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+  subject                Subject?           @relation(fields: [subjectId], references: [id], onDelete: SetNull)
   room                   String?
   startTime              String?
   endTime                String?
   absentCutoffTime       String?
   requireTeacherApproval Boolean            @default(false)
-  teacherId              String
-  teacher                Teacher            @relation(fields: [teacherId], references: [id], onDelete: Cascade)
+  teacherId              String?
+  teacher                Teacher?           @relation(fields: [teacherId], references: [id], onDelete: SetNull)
   students               Student[]
   schedules              SectionSchedule[]
   qrSessions             QRSession[]
@@ -103,7 +104,7 @@ model Student {
   isVerified             Boolean                @default(true)
   isActive               Boolean                @default(true)
 
-  faceVerificationStatus FaceVerificationStatus @default(NOT_REGISTERED)
+  faceVerificationStatus FaceVerificationStatus @default(DISABLED)
   faceTemplateEncrypted  String?
   faceRegisteredAt       DateTime?
   faceLastVerifiedAt     DateTime?
@@ -158,8 +159,8 @@ model AttendanceRecord {
   id        String   @id @default(uuid())
   studentId String
   student   Student  @relation(fields: [studentId], references: [id], onDelete: Cascade)
-  sectionId String
-  section   Section  @relation(fields: [sectionId], references: [id], onDelete: Cascade)
+  sectionId String?
+  section   Section? @relation(fields: [sectionId], references: [id], onDelete: SetNull)
   type      String
   status    String
   date      String

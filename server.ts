@@ -1,90 +1,60 @@
 import 'dotenv/config';
 import express from 'express';
-import cors from 'cors';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
+import QRCode from 'qrcode';
 import fs from 'fs';
 import path from 'path';
+import prisma from './src/lib/prisma';
+import { deletePhoto, isBadPhoto, prepareStorage, readPhoto, savePhoto } from './src/lib/storage';
 
 const app = express();
 
 const PORT = Number(process.env.PORT || 5001);
-const JWT_SECRET = process.env.JWT_SECRET || 'qr_attendance_super_secret_key_2026';
-const LOCAL_DB_PATH = path.join(process.cwd(), 'local-db.json');
+const JWT_SECRET = process.env.JWT_SECRET || '';
+const ADMIN_USERNAME = process.env.ADMIN_USERNAME || 'admin';
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
 
-interface LocalDatabaseSchema {
-  teachers: any[];
-  students: any[];
-  subjects: any[];
-  sections: any[];
-  schedules: any[];
-  qrSessions: any[];
-  attendanceRecords: any[];
-  passwordResetRequests: any[];
+if (!JWT_SECRET || !ADMIN_PASSWORD) {
+  console.error('JWT_SECRET and ADMIN_PASSWORD must be set (see .env.example).');
+  process.exit(1);
 }
 
-const DEFAULT_LOCAL_DB: LocalDatabaseSchema = {
-  teachers: [],
-  students: [],
-  subjects: [],
-  sections: [],
-  schedules: [],
-  qrSessions: [],
-  attendanceRecords: [],
-  passwordResetRequests: []
+// Snapshot of the lookup tables, newest first. Writes go straight through Prisma.
+async function loadDb() {
+  const newest = { orderBy: { createdAt: 'desc' as const } };
+  const [teachers, students, subjects, sections, schedules] = await Promise.all([
+    prisma.teacher.findMany(newest),
+    prisma.student.findMany(newest),
+    prisma.subject.findMany(newest),
+    prisma.section.findMany(newest),
+    prisma.sectionSchedule.findMany(newest)
+  ]);
+  return {
+    teachers: teachers as any[],
+    students: students as any[],
+    subjects: subjects as any[],
+    sections: sections as any[],
+    schedules: schedules as any[]
+  };
+}
+
+type DbSnapshot = Awaited<ReturnType<typeof loadDb>>;
+
+// Strip secrets before a row is sent to a client.
+function withoutSecrets(row: any) {
+  if (!row) return null;
+  const { passwordHash, faceTemplateEncrypted, ...safe } = row;
+  return safe;
+}
+
+const recordInclude = {
+  student: { select: { id: true, studentCode: true, name: true } }
 };
 
-function readLocalDb(): LocalDatabaseSchema {
-  try {
-    if (!fs.existsSync(LOCAL_DB_PATH)) {
-      fs.writeFileSync(LOCAL_DB_PATH, JSON.stringify(DEFAULT_LOCAL_DB, null, 2), 'utf-8');
-      return {
-        teachers: [],
-        students: [],
-        subjects: [],
-        sections: [],
-        schedules: [],
-        qrSessions: [],
-        attendanceRecords: [],
-        passwordResetRequests: []
-      };
-    }
-    const raw = fs.readFileSync(LOCAL_DB_PATH, 'utf-8');
-    const parsed = JSON.parse(raw || '{}');
-    return {
-      teachers: Array.isArray(parsed.teachers) ? parsed.teachers : [],
-      students: Array.isArray(parsed.students) ? parsed.students : [],
-      subjects: Array.isArray(parsed.subjects) ? parsed.subjects : [],
-      sections: Array.isArray(parsed.sections) ? parsed.sections : [],
-      schedules: Array.isArray(parsed.schedules) ? parsed.schedules : [],
-      qrSessions: Array.isArray(parsed.qrSessions) ? parsed.qrSessions : [],
-      attendanceRecords: Array.isArray(parsed.attendanceRecords) ? parsed.attendanceRecords : [],
-      passwordResetRequests: Array.isArray(parsed.passwordResetRequests)
-        ? parsed.passwordResetRequests
-        : []
-    };
-  } catch (err) {
-    console.error('Failed reading local-db.json:', err);
-    return {
-      teachers: [],
-      students: [],
-      subjects: [],
-      sections: [],
-      schedules: [],
-      qrSessions: [],
-      attendanceRecords: [],
-      passwordResetRequests: []
-    };
-  }
-}
-
-function writeLocalDb(data: LocalDatabaseSchema): void {
-  try {
-    fs.writeFileSync(LOCAL_DB_PATH, JSON.stringify(data, null, 2), 'utf-8');
-  } catch (err) {
-    console.error('Failed writing local-db.json:', err);
-  }
+function formatRecord(record: any) {
+  return { ...record, studentCode: record.student?.studentCode };
 }
 
 function makeId(prefix = 'id'): string {
@@ -92,9 +62,11 @@ function makeId(prefix = 'id'): string {
 }
 
 // ==========================================
-// EXPRESS & LOCAL DB HELPERS
+// EXPRESS & DATABASE HELPERS
 // ==========================================
-app.use(cors());
+// Behind a hosting proxy (e.g. Railway) use the visitor's address, not the proxy's
+if (process.env.TRUST_PROXY) app.set('trust proxy', Number(process.env.TRUST_PROXY));
+
 app.use(express.json({ limit: '15mb' }));
 app.use(express.urlencoded({ extended: true, limit: '15mb' }));
 
@@ -115,6 +87,72 @@ function verifyToken(req: any, res: any, next: any) {
   }
 }
 
+function requireRole(...roles: string[]) {
+  return [
+    verifyToken,
+    (req: any, res: any, next: any) =>
+      roles.includes(String(req.user?.role))
+        ? next()
+        : res.status(403).json({ success: false, error: 'Access Denied' })
+  ];
+}
+
+// Admins manage every section; teachers only their own.
+async function canManageSection(user: any, sectionId: string | null | undefined) {
+  if (!sectionId) return false;
+  const section = await prisma.section.findUnique({ where: { id: String(sectionId) } });
+  if (!section) return false;
+  return user.role === 'admin' || section.teacherId === String(user.id);
+}
+
+function forbidden(res: any) {
+  return res.status(403).json({ success: false, error: 'You do not manage this section.' });
+}
+
+// Blocks password and code guessing: failed attempts only, per address and account.
+const failedAttempts = new Map<string, { count: number; resetAt: number }>();
+
+function limitFailures(req: any, res: any, next: any) {
+  const account = String(
+    req.body?.studentCode || req.body?.studentId || req.body?.username || req.body?.identifier || ''
+  ).toLowerCase();
+  const key = `${req.ip}|${req.path}|${account}`;
+  const now = Date.now();
+  let entry = failedAttempts.get(key);
+  if (!entry || entry.resetAt < now) entry = { count: 0, resetAt: now + 15 * 60 * 1000 };
+  if (entry.count >= 10) {
+    return res
+      .status(429)
+      .json({ success: false, error: 'Too many failed attempts. Try again in 15 minutes.' });
+  }
+  res.on('finish', () => {
+    if (res.statusCode === 400 || res.statusCode === 401) {
+      entry!.count += 1;
+      failedAttempts.set(key, entry!);
+    }
+  });
+  return next();
+}
+
+// Removes stored photo files that no student, teacher or attendance record still uses.
+async function deleteUnusedPhotos(urls: (string | null | undefined)[]) {
+  for (const url of new Set(urls)) {
+    if (!url?.startsWith('/api/photos/')) continue;
+    const uses = await Promise.all([
+      prisma.student.count({ where: { photoUrl: url } }),
+      prisma.teacher.count({ where: { photo: url } }),
+      prisma.attendanceRecord.count({ where: { photoUrl: url } })
+    ]);
+    if (uses.every((n) => n === 0)) {
+      await deletePhoto(url).catch((err) => console.error('Could not delete photo:', err));
+    }
+  }
+}
+
+function randomPassword(): string {
+  return crypto.randomBytes(6).toString('base64url');
+}
+
 function isBcryptHashValue(value: unknown): boolean {
   return (
     typeof value === 'string' &&
@@ -122,7 +160,7 @@ function isBcryptHashValue(value: unknown): boolean {
   );
 }
 
-function generateUnique6DigitId(model: 'teacher' | 'student', dbData: LocalDatabaseSchema): string {
+function generateUnique6DigitId(model: 'teacher' | 'student', dbData: DbSnapshot): string {
   for (let i = 0; i < 50; i++) {
     const candidate = String(crypto.randomInt(100000, 1000000));
     if (model === 'teacher') {
@@ -153,7 +191,7 @@ function ensureSixDigitCode(code: unknown, fallbackSeed = ''): string {
   return String(num);
 }
 
-function resolveValidTeacherId(rawTeacherId: unknown, dbData: LocalDatabaseSchema): string | null {
+function resolveValidTeacherId(rawTeacherId: unknown, dbData: DbSnapshot): string | null {
   const key = String(rawTeacherId || '').trim();
   if (!key) return null;
 
@@ -172,7 +210,7 @@ function resolveValidSectionId(
   requestedSection: unknown,
   studentSectionId: unknown,
   student: any,
-  dbData: LocalDatabaseSchema
+  dbData: DbSnapshot
 ): string | null {
   const candidates = [requestedSection, studentSectionId, student?.section?.name]
     .map((v) => String(v || '').trim())
@@ -191,7 +229,7 @@ function resolveValidSectionId(
   return null;
 }
 
-function enrichStudentRelations(student: any, dbData: LocalDatabaseSchema) {
+function enrichStudentRelations(student: any, dbData: DbSnapshot) {
   const section =
     dbData.sections.find((s) => String(s.id) === String(student?.sectionId || '')) || null;
   const subject =
@@ -206,6 +244,7 @@ function enrichStudentRelations(student: any, dbData: LocalDatabaseSchema) {
         String(t.id) ===
         String(student?.teacherId || section?.teacherId || subject?.teacherId || '')
     ) || null;
+  const safeTeacher = withoutSecrets(teacher);
 
   const schedules = section
     ? dbData.schedules.filter((sch) => String(sch.sectionId) === String(section.id))
@@ -217,17 +256,17 @@ function enrichStudentRelations(student: any, dbData: LocalDatabaseSchema) {
       ? {
           ...section,
           subject,
-          teacher,
+          teacher: safeTeacher,
           schedules
         }
       : null,
     subject: subject
       ? {
           ...subject,
-          teacher
+          teacher: safeTeacher
         }
       : null,
-    teacher
+    teacher: safeTeacher
   };
 }
 
@@ -264,7 +303,7 @@ function formatStudentResponse(st: any, includeTempPassword?: string) {
   };
 }
 
-function resolveFullStudentAssignment(student: any, dbData: LocalDatabaseSchema) {
+function resolveFullStudentAssignment(student: any, dbData: DbSnapshot) {
   const enriched = enrichStudentRelations(student, dbData);
   let effectiveSection = enriched.section || null;
 
@@ -358,7 +397,7 @@ function resolveFullStudentAssignment(student: any, dbData: LocalDatabaseSchema)
     teacherId,
     subjectId,
     sectionId,
-    teacher: effectiveTeacher,
+    teacher: withoutSecrets(effectiveTeacher),
     subject: effectiveSubject,
     section: effectiveSection
   };
@@ -379,25 +418,47 @@ function resolveFullStudentAssignment(student: any, dbData: LocalDatabaseSchema)
 // ==========================================
 // HEALTH CHECK
 // ==========================================
-app.get('/api/health', (_req, res) => {
-  const dbData = readLocalDb();
-  return res.json({
-    success: true,
-    status: 'ok',
-    database: 'local-json',
-    counts: {
-      teachers: dbData.teachers.length,
-      students: dbData.students.length,
-      sections: dbData.sections.length,
-      records: dbData.attendanceRecords.length
-    }
-  });
+app.get('/api/health', async (_req, res) => {
+  try {
+    const [teachers, students, sections, records] = await Promise.all([
+      prisma.teacher.count(),
+      prisma.student.count(),
+      prisma.section.count(),
+      prisma.attendanceRecord.count()
+    ]);
+    return res.json({
+      success: true,
+      status: 'ok',
+      database: 'postgresql',
+      counts: { teachers, students, sections, records }
+    });
+  } catch (err) {
+    console.error('Health check failed:', err);
+    return res.status(503).json({ success: false, status: 'error', database: 'postgresql' });
+  }
+});
+
+// File names are random and unguessable, so <img> tags can load them without a token
+app.get('/api/photos/:key', async (req, res) => {
+  try {
+    const photo = await readPhoto(String(req.params.key));
+    if (!photo) return res.status(404).json({ success: false, error: 'Photo not found' });
+    res.set({
+      'Content-Type': photo.type,
+      'Cache-Control': 'private, max-age=86400',
+      'X-Content-Type-Options': 'nosniff'
+    });
+    return photo.body.pipe(res);
+  } catch (err) {
+    console.error('GET /api/photos error:', err);
+    return res.status(500).json({ success: false, error: 'Failed to load photo' });
+  }
 });
 
 // ==========================================
 // FACE ROUTES (DISABLED - PHOTO & CREDENTIAL MODE)
 // ==========================================
-app.post('/api/face/challenge', (_req, res) => {
+app.post('/api/face/challenge', async (_req, res) => {
   return res.json({
     success: true,
     disabled: true,
@@ -405,7 +466,7 @@ app.post('/api/face/challenge', (_req, res) => {
   });
 });
 
-app.post('/api/face/enroll', (_req, res) => {
+app.post('/api/face/enroll', async (_req, res) => {
   return res.json({
     success: true,
     verified: true,
@@ -414,7 +475,7 @@ app.post('/api/face/enroll', (_req, res) => {
   });
 });
 
-app.post('/api/face/verify', (_req, res) => {
+app.post('/api/face/verify', async (_req, res) => {
   return res.json({
     success: true,
     verified: true,
@@ -423,7 +484,7 @@ app.post('/api/face/verify', (_req, res) => {
   });
 });
 
-app.post('/api/admin/students/:studentId/reset-face', verifyToken, (req: any, res) => {
+app.post('/api/admin/students/:studentId/reset-face', requireRole('admin'), async (req: any, res) => {
   try {
     if (String(req.user?.role || '').toLowerCase() !== 'admin') {
       return res.status(403).json({ success: false, error: 'Admin access only' });
@@ -431,7 +492,7 @@ app.post('/api/admin/students/:studentId/reset-face', verifyToken, (req: any, re
 
     const rawId = String(req.params?.studentId || '').trim();
     const adminId = String(req.user?.id || req.body?.adminId || 'admin').trim();
-    const dbData = readLocalDb();
+    const dbData = await loadDb();
 
     const idx = dbData.students.findIndex(
       (s) => String(s.id) === rawId || String(s.studentCode) === rawId
@@ -440,18 +501,16 @@ app.post('/api/admin/students/:studentId/reset-face', verifyToken, (req: any, re
       return res.status(404).json({ success: false, error: 'Student not found.' });
     }
 
-    dbData.students[idx] = {
-      ...dbData.students[idx],
-      faceTemplateEncrypted: null,
-      faceVerificationStatus: 'DISABLED',
-      isVerified: true,
-      faceResetAt: new Date().toISOString(),
-      faceResetByAdminId: adminId,
-      updatedAt: new Date().toISOString()
-    };
-    writeLocalDb(dbData);
-
-    const updated = dbData.students[idx];
+    const updated = await prisma.student.update({
+      where: { id: dbData.students[idx].id },
+      data: {
+        faceTemplateEncrypted: null,
+        faceVerificationStatus: 'DISABLED',
+        isVerified: true,
+        faceResetAt: new Date(),
+        faceResetByAdminId: adminId
+      }
+    });
     return res.json({
       success: true,
       studentId: ensureSixDigitCode(updated.studentCode, updated.id),
@@ -469,14 +528,14 @@ app.post('/api/admin/students/:studentId/reset-face', verifyToken, (req: any, re
 // ==========================================
 // ATTENDANCE SCAN & VERIFICATION ROUTES (NO FACE VERIFICATION)
 // ==========================================
-app.post('/api/attendance/scan', async (req, res) => {
+app.post('/api/attendance/scan', limitFailures, async (req, res) => {
   try {
     const studentId = String(req.body?.studentId || '').trim();
-    const studentNameInput = String(req.body?.studentName || '').trim();
     const password = String(req.body?.password || '').trim();
     const capturedPhoto = String(
       req.body?.capturedPhoto || req.body?.photoDataUrl || req.body?.photoUrl || ''
     ).trim();
+    const qrToken = String(req.body?.qrToken || '').trim();
 
     let parsedQr: any = {};
     try {
@@ -485,177 +544,127 @@ app.post('/api/attendance/scan', async (req, res) => {
           ? JSON.parse(req.body.qrData)
           : req.body?.qrData || {};
     } catch {}
-
     const type = parsedQr?.type === 'Out' ? 'Out' : 'In';
-    const sectionCandidate = String(parsedQr?.sectionId || req.body?.sectionId || '').trim();
-    const sectionNameCandidate = String(
-      parsedQr?.sectionName || req.body?.sectionName || ''
-    ).trim();
-    const subjectCandidate = String(parsedQr?.subjectId || req.body?.subjectId || '').trim();
-    const subjectNameCandidate = String(
-      parsedQr?.subjectName || req.body?.subjectName || ''
-    ).trim();
-    const teacherIdCandidate = String(parsedQr?.teacherId || req.body?.teacherId || '').trim();
 
-    if (!studentId && !studentNameInput) {
+    if (!studentId || !password) {
       return res
         .status(400)
-        .json({ success: false, error: 'Error attendance: Student ID is required.' });
+        .json({ success: false, error: 'Student ID and password are required.' });
     }
 
-    const dbData = readLocalDb();
-    const studentIdx = dbData.students.findIndex((s) => {
-      if (s.isActive === false) return false;
-      const matchesId =
-        studentId && (String(s.id) === studentId || String(s.studentCode) === studentId);
-      const matchesName =
-        studentNameInput &&
-        String(s.name || '').toLowerCase() === studentNameInput.toLowerCase();
-      return matchesId || matchesName;
-    });
-
-    if (studentIdx === -1) {
-      return res
-        .status(404)
-        .json({ success: false, error: 'Error attendance: Student not found.' });
-    }
-
-    const student = enrichStudentRelations(dbData.students[studentIdx], dbData);
-
-    if (type === 'In' && password) {
-      const passOk = isBcryptHashValue(student.passwordHash)
-        ? await bcrypt.compare(password, student.passwordHash).catch(() => false)
-        : password === student.passwordHash || password === student.studentCode;
-      if (!passOk) {
-        return res.status(401).json({ success: false, error: 'Invalid password!' });
-      }
-    }
-
-    if (
-      !student.sectionId &&
-      !student.section?.name &&
-      !sectionCandidate &&
-      !sectionNameCandidate
-    ) {
-      return res.status(400).json({
-        success: false,
-        error:
-          'Error attendance: Student has an unassigned section yet. Assign a Section first.'
-      });
-    }
-
-    let validSectionId = resolveValidSectionId(
-      sectionCandidate || sectionNameCandidate,
-      student.sectionId,
-      student,
-      dbData
+    const dbData = await loadDb();
+    const found = dbData.students.find(
+      (s) => s.isActive !== false && (s.id === studentId || s.studentCode === studentId)
     );
+    const passOk = found ? await bcrypt.compare(password, found.passwordHash) : false;
+    if (!found || !passOk) {
+      return res.status(401).json({ success: false, error: 'Invalid password!' });
+    }
+    const student = enrichStudentRelations(found, dbData);
 
-    const resolvedSectionName =
-      sectionNameCandidate || student.section?.name || sectionCandidate || '';
-
-    if (!validSectionId && resolvedSectionName) {
-      const existingByName = dbData.sections.find(
-        (sec) => String(sec.name || '').toLowerCase() === resolvedSectionName.toLowerCase()
-      );
-      if (existingByName) {
-        validSectionId = existingByName.id;
-      } else {
-        const resolvedTeacherId = teacherIdCandidate
-          ? resolveValidTeacherId(teacherIdCandidate, dbData)
-          : null;
-        const createdSec = {
-          id: makeId('sec'),
-          name: resolvedSectionName,
-          teacherId: resolvedTeacherId,
-          subjectId: null,
-          room: '',
-          startTime: '08:00',
-          endTime: '17:00',
-          absentCutoffTime: '08:30',
-          requireTeacherApproval: false,
-          createdAt: new Date().toISOString()
-        };
-        dbData.sections.unshift(createdSec);
-        validSectionId = createdSec.id;
+    let sectionId: string | null;
+    if (qrToken) {
+      const session = await prisma.qRSession.findUnique({ where: { token: qrToken } });
+      if (!session) {
+        return res.status(400).json({ success: false, error: 'This QR code is not valid.' });
       }
+      if (session.type !== type) {
+        return res
+          .status(400)
+          .json({ success: false, error: `This QR code is for Time-${session.type}.` });
+      }
+      sectionId = session.sectionId;
+    } else {
+      sectionId = resolveValidSectionId(
+        parsedQr?.sectionId || req.body?.sectionId,
+        student.sectionId,
+        student,
+        dbData
+      );
     }
 
-    if (!validSectionId) {
+    if (!sectionId) {
       return res.status(400).json({
         success: false,
-        error:
-          'Error attendance: No valid Section found in database. Create or assign a Section first.'
+        error: 'No section found. Ask your teacher to assign one.'
       });
     }
 
-    const resolvedSubjectName =
-      subjectNameCandidate || subjectCandidate || student.subject?.name || '';
-    let subIdToUse = student.subjectId || null;
-    if (resolvedSubjectName) {
-      const existingSub = dbData.subjects.find(
-        (sub) => String(sub.name || '').toLowerCase() === resolvedSubjectName.toLowerCase()
-      );
-      if (existingSub) {
-        subIdToUse = existingSub.id;
-      } else {
-        const createdSub = {
-          id: makeId('sub'),
-          name: resolvedSubjectName,
-          sectionId: validSectionId,
-          teacherId: student.teacherId || null,
-          createdAt: new Date().toISOString()
-        };
-        dbData.subjects.unshift(createdSub);
-        subIdToUse = createdSub.id;
-      }
+    if (isBadPhoto(capturedPhoto)) {
+      return res.status(400).json({ success: false, error: 'Photo must be a JPEG, PNG or WebP image.' });
     }
-
-    dbData.students[studentIdx] = {
-      ...dbData.students[studentIdx],
-      sectionId: validSectionId,
-      ...(subIdToUse ? { subjectId: subIdToUse } : {}),
-      ...(capturedPhoto ? { photoUrl: capturedPhoto } : {}),
-      updatedAt: new Date().toISOString()
-    };
+    const storedPhoto = await savePhoto(capturedPhoto);
+    if (storedPhoto) {
+      await prisma.student.update({
+        where: { id: found.id },
+        data: { photoUrl: storedPhoto }
+      });
+    }
 
     const now = new Date();
-    const dateStr = now.toISOString().split('T')[0];
-    const timeStr = now.toTimeString().slice(0, 5);
-    const finalPhoto = capturedPhoto || dbData.students[studentIdx].photoUrl || '';
-
-    const record = {
-      id: makeId('att'),
-      studentId: dbData.students[studentIdx].id,
-      studentCode: dbData.students[studentIdx].studentCode,
-      sectionId: validSectionId,
-      date: dateStr,
-      time: timeStr,
-      type,
-      status: 'Present',
-      photoUrl: finalPhoto,
-      createdAt: now.toISOString(),
-      student: {
-        id: dbData.students[studentIdx].id,
-        studentCode: dbData.students[studentIdx].studentCode,
-        name: dbData.students[studentIdx].name
-      }
-    };
-
-    dbData.attendanceRecords.unshift(record);
-    writeLocalDb(dbData);
+    const finalPhoto = storedPhoto || found.photoUrl || '';
+    const record = formatRecord(
+      await prisma.attendanceRecord.create({
+        data: {
+          id: makeId('att'),
+          studentId: found.id,
+          sectionId,
+          date: now.toISOString().split('T')[0],
+          time: now.toTimeString().slice(0, 5),
+          type,
+          status: 'Present',
+          photoUrl: finalPhoto
+        },
+        include: recordInclude
+      })
+    );
 
     return res.json({ success: true, photoUrl: finalPhoto, record });
-  } catch (err: any) {
+  } catch (err) {
     console.error('POST /api/attendance/scan error:', err);
-    return res.status(500).json({
-      success: false,
-      error: err?.message || 'Error attendance: Failed to record attendance.'
-    });
+    return res.status(500).json({ success: false, error: 'Failed to record attendance.' });
   }
 });
 
-app.post('/api/student/verify-attendance', verifyToken, (req: any, res) => {
+app.post('/api/attendance/qr-session', requireRole('teacher', 'admin'), async (req: any, res) => {
+  try {
+    const sectionId = String(req.body?.sectionId || '').trim();
+    const type = /out/i.test(String(req.body?.type || '')) ? 'Out' : 'In';
+    if (!(await canManageSection(req.user, sectionId))) return forbidden(res);
+
+    const section = await prisma.section.findUniqueOrThrow({
+      where: { id: sectionId },
+      include: { subject: true, teacher: true }
+    });
+
+    // One reusable code per section and type
+    const session =
+      (await prisma.qRSession.findFirst({ where: { sectionId, type } })) ||
+      (await prisma.qRSession.create({
+        data: { sectionId, type, token: crypto.randomBytes(24).toString('hex') }
+      }));
+
+    const content = JSON.stringify({
+      system: 'KHLARESKWELA_ATTENDANCE_QR',
+      token: session.token,
+      mode: type === 'Out' ? 'TIME_OUT' : 'TIME_IN',
+      teacherId: section.teacherId,
+      sectionId: section.id,
+      sectionName: section.name,
+      subjectId: section.subjectId
+    });
+
+    return res.json({
+      success: true,
+      qrImageUrl: await QRCode.toDataURL(content, { width: 512, margin: 2 })
+    });
+  } catch (err) {
+    console.error('POST /api/attendance/qr-session error:', err);
+    return res.status(500).json({ success: false, error: 'Failed to generate QR code.' });
+  }
+});
+
+app.post('/api/student/verify-attendance', requireRole('student'), async (req: any, res) => {
   try {
     const qrToken = String(req.body?.qrToken || '').trim();
     const capturedPhoto = String(
@@ -669,7 +678,7 @@ app.post('/api/student/verify-attendance', verifyToken, (req: any, res) => {
       });
     }
 
-    const dbData = readLocalDb();
+    const dbData = await loadDb();
     const userKey = String(req.user?.id || req.user?.studentCode || '').trim();
     const studentIdx = dbData.students.findIndex(
       (s) => s.isActive !== false && (String(s.id) === userKey || String(s.studentCode) === userKey)
@@ -681,88 +690,45 @@ app.post('/api/student/verify-attendance', verifyToken, (req: any, res) => {
 
     const student = enrichStudentRelations(dbData.students[studentIdx], dbData);
 
-    let qrSectionCandidate: string | null = null;
-    try {
-      const parsed = JSON.parse(qrToken);
-      if (parsed?.sectionId) qrSectionCandidate = String(parsed.sectionId).trim();
-    } catch {
-      const qrSession = dbData.qrSessions.find((q) => String(q.token) === qrToken);
-      if (qrSession?.sectionId) {
-        qrSectionCandidate = String(qrSession.sectionId).trim();
-      }
+    let session = await prisma.qRSession.findUnique({ where: { token: qrToken } });
+    if (!session) {
+      try {
+        const token = String(JSON.parse(qrToken)?.token || '');
+        if (token) session = await prisma.qRSession.findUnique({ where: { token } });
+      } catch {}
     }
-
-    let validSectionId = resolveValidSectionId(
-      qrSectionCandidate,
-      student.sectionId,
-      student,
-      dbData
-    );
-
-    const fallbackSectionName = String(student.section?.name || qrSectionCandidate || '').trim();
-    if (!validSectionId && fallbackSectionName) {
-      const existingByName = dbData.sections.find(
-        (sec) => String(sec.name || '').toLowerCase() === fallbackSectionName.toLowerCase()
-      );
-      if (existingByName) {
-        validSectionId = existingByName.id;
-      } else {
-        const createdSec = {
-          id: makeId('sec'),
-          name: fallbackSectionName,
-          teacherId: null,
-          subjectId: null,
-          room: '',
-          startTime: '08:00',
-          endTime: '17:00',
-          absentCutoffTime: '08:30',
-          requireTeacherApproval: false,
-          createdAt: new Date().toISOString()
-        };
-        dbData.sections.unshift(createdSec);
-        validSectionId = createdSec.id;
-      }
+    if (!session) {
+      return res.status(400).json({ success: false, error: 'This QR code is not valid.' });
     }
+    const validSectionId = session.sectionId;
 
-    if (!validSectionId) {
-      return res.status(400).json({
-        success: false,
-        error: 'No valid Section found in database. Please create or assign a Section first.'
-      });
+    if (isBadPhoto(capturedPhoto)) {
+      return res.status(400).json({ success: false, error: 'Photo must be a JPEG, PNG or WebP image.' });
     }
-
-    dbData.students[studentIdx] = {
-      ...dbData.students[studentIdx],
-      sectionId: validSectionId,
-      ...(capturedPhoto ? { photoUrl: capturedPhoto } : {}),
-      updatedAt: new Date().toISOString()
-    };
+    const storedPhoto = await savePhoto(capturedPhoto);
+    await prisma.student.update({
+      where: { id: dbData.students[studentIdx].id },
+      data: { photoUrl: storedPhoto }
+    });
 
     const now = new Date();
-    const dateStr = now.toISOString().split('T')[0];
-    const timeStr = now.toTimeString().slice(0, 5);
-    const finalPhoto = capturedPhoto || dbData.students[studentIdx].photoUrl || '';
+    const finalPhoto = storedPhoto;
 
-    const record = {
-      id: makeId('att'),
-      studentId: dbData.students[studentIdx].id,
-      studentCode: dbData.students[studentIdx].studentCode,
-      sectionId: validSectionId,
-      date: dateStr,
-      time: timeStr,
-      type: 'In',
-      status: 'Present',
-      photoUrl: finalPhoto,
-      createdAt: now.toISOString(),
-      student: {
-        id: dbData.students[studentIdx].id,
-        studentCode: dbData.students[studentIdx].studentCode,
-        name: dbData.students[studentIdx].name
-      }
-    };
-
-    dbData.attendanceRecords.unshift(record);
-    writeLocalDb(dbData);
+    const record = formatRecord(
+      await prisma.attendanceRecord.create({
+        data: {
+          id: makeId('att'),
+          studentId: dbData.students[studentIdx].id,
+          sectionId: validSectionId,
+          date: now.toISOString().split('T')[0],
+          time: now.toTimeString().slice(0, 5),
+          type: session.type,
+          status: 'Present',
+          photoUrl: finalPhoto
+        },
+        include: recordInclude
+      })
+    );
 
     const updatedSection = dbData.sections.find((s) => String(s.id) === String(validSectionId));
 
@@ -770,8 +736,8 @@ app.post('/api/student/verify-attendance', verifyToken, (req: any, res) => {
       success: true,
       verified: true,
       status: 'Present',
-      sectionName: updatedSection?.name || student.section?.name || fallbackSectionName || '',
-      type: 'In',
+      sectionName: updatedSection?.name || '',
+      type: session.type,
       photoUrl: finalPhoto,
       message: 'Attendance recorded with photo!',
       record
@@ -788,7 +754,7 @@ app.post('/api/student/verify-attendance', verifyToken, (req: any, res) => {
 // ==========================================
 // AUTH & PASSWORD RECOVERY ROUTES
 // ==========================================
-app.post('/api/auth/login', async (req, res) => {
+app.post('/api/auth/login', limitFailures, async (req, res) => {
   try {
     const rawIdentifier = String(
       req.body?.studentCode ?? req.body?.username ?? req.body?.idNumber ?? req.body?.email ?? ''
@@ -802,13 +768,9 @@ app.post('/api/auth/login', async (req, res) => {
         .json({ success: false, error: 'ID/Username and password are required' });
     }
 
-    const adminUser = process.env.ADMIN_USERNAME || 'admin';
-    const adminPass = process.env.ADMIN_PASSWORD || 'changeme123';
+    const adminUser = ADMIN_USERNAME;
 
-    if (
-      rawIdentifier.toLowerCase() === adminUser.toLowerCase() &&
-      (password === adminPass || password === 'admin')
-    ) {
+    if (rawIdentifier.toLowerCase() === adminUser.toLowerCase() && password === ADMIN_PASSWORD) {
       if (requestedRole && requestedRole !== 'admin') {
         return res.status(403).json({ success: false, error: 'Access Denied' });
       }
@@ -830,7 +792,7 @@ app.post('/api/auth/login', async (req, res) => {
       });
     }
 
-    const dbData = readLocalDb();
+    const dbData = await loadDb();
     const teacher = dbData.teachers.find(
       (t) =>
         String(t.id) === rawIdentifier ||
@@ -841,7 +803,7 @@ app.post('/api/auth/login', async (req, res) => {
     if (teacher) {
       const isTeacherPasswordValid = isBcryptHashValue(teacher.passwordHash)
         ? await bcrypt.compare(password, teacher.passwordHash).catch(() => false)
-        : teacher.passwordHash === password;
+        : false;
 
       if (isTeacherPasswordValid) {
         if (requestedRole && requestedRole !== 'teacher') {
@@ -879,7 +841,7 @@ app.post('/api/auth/login', async (req, res) => {
     if (studentCandidate) {
       const passwordOk = isBcryptHashValue(studentCandidate.passwordHash)
         ? await bcrypt.compare(password, studentCandidate.passwordHash).catch(() => false)
-        : password === studentCandidate.passwordHash;
+        : false;
 
       if (!passwordOk) {
         return res
@@ -936,7 +898,7 @@ app.post('/api/auth/login', async (req, res) => {
   }
 });
 
-app.get('/api/auth/me', verifyToken, (req: any, res) => {
+app.get('/api/auth/me', verifyToken, async (req: any, res) => {
   try {
     const id = String(req.user?.id || '');
     const role = String(req.user?.role || '').toLowerCase();
@@ -946,7 +908,7 @@ app.get('/api/auth/me', verifyToken, (req: any, res) => {
         success: true,
         user: {
           id: 'admin',
-          username: process.env.ADMIN_USERNAME || 'admin',
+          username: ADMIN_USERNAME,
           role: 'admin',
           name: 'Administrator',
           email: 'admin@edu.com'
@@ -954,7 +916,7 @@ app.get('/api/auth/me', verifyToken, (req: any, res) => {
       });
     }
 
-    const dbData = readLocalDb();
+    const dbData = await loadDb();
 
     if (role === 'teacher') {
       const teacher = dbData.teachers.find((t) => String(t.id) === id);
@@ -1029,7 +991,7 @@ app.post('/api/auth/change-password', verifyToken, async (req: any, res) => {
         .json({ success: false, error: 'New password must be at least 6 characters' });
     }
 
-    const dbData = readLocalDb();
+    const dbData = await loadDb();
     const userKey = String(req.user.id || req.user.studentCode || '').trim();
     const studentIdx = dbData.students.findIndex(
       (s) => String(s.id) === userKey || String(s.studentCode) === userKey
@@ -1042,7 +1004,7 @@ app.post('/api/auth/change-password', verifyToken, async (req: any, res) => {
     const student = dbData.students[studentIdx];
     const validCurrent = isBcryptHashValue(student.passwordHash)
       ? await bcrypt.compare(currentPassword, student.passwordHash).catch(() => false)
-      : currentPassword === student.passwordHash;
+      : false;
 
     if (!validCurrent) {
       return res.status(401).json({ success: false, error: 'Current password is incorrect' });
@@ -1056,14 +1018,10 @@ app.post('/api/auth/change-password', verifyToken, async (req: any, res) => {
     }
 
     const passwordHash = await bcrypt.hash(newPassword, 10);
-    dbData.students[studentIdx] = {
-      ...student,
-      passwordHash,
-      mustChangePassword: false,
-      passwordChangedAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString()
-    };
-    writeLocalDb(dbData);
+    dbData.students[studentIdx] = await prisma.student.update({
+      where: { id: student.id },
+      data: { passwordHash, mustChangePassword: false, passwordChangedAt: new Date() }
+    });
 
     const resolved = resolveFullStudentAssignment(dbData.students[studentIdx], dbData);
 
@@ -1085,7 +1043,7 @@ app.post('/api/auth/change-password', verifyToken, async (req: any, res) => {
   }
 });
 
-app.post('/api/auth/forgot-password', (req, res) => {
+app.post('/api/auth/forgot-password', limitFailures, async (req, res) => {
   try {
     const query = String(
       req.body?.identifier ?? req.body?.studentCode ?? req.body?.name ?? ''
@@ -1098,7 +1056,7 @@ app.post('/api/auth/forgot-password', (req, res) => {
       });
     }
 
-    const dbData = readLocalDb();
+    const dbData = await loadDb();
     const student = dbData.students.find(
       (s) =>
         s.isActive !== false &&
@@ -1114,21 +1072,18 @@ app.post('/api/auth/forgot-password', (req, res) => {
       });
     }
 
-    const existingPending = dbData.passwordResetRequests.find(
-      (r) =>
-        String(r.studentId) === String(student.id) &&
-        (r.status === 'PENDING' || r.status === 'APPROVED')
-    );
+    const existingPending = await prisma.passwordResetRequest.findFirst({
+      where: { studentId: student.id, status: { in: ['PENDING', 'APPROVED'] } }
+    });
 
     if (!existingPending) {
-      dbData.passwordResetRequests.unshift({
-        id: makeId('pwd_rst'),
-        studentId: student.id,
-        studentCode: student.studentCode,
-        status: 'PENDING',
-        createdAt: new Date().toISOString()
+      await prisma.passwordResetRequest.create({
+        data: {
+          id: makeId('pwd_rst'),
+          studentId: student.id,
+          studentCode: student.studentCode
+        }
       });
-      writeLocalDb(dbData);
     }
 
     return res.json({
@@ -1142,7 +1097,7 @@ app.post('/api/auth/forgot-password', (req, res) => {
   }
 });
 
-app.post('/api/auth/reset-password', async (req, res) => {
+app.post('/api/auth/reset-password', limitFailures, async (req, res) => {
   try {
     const studentCode = String(req.body?.studentCode ?? '').trim();
     const code = String(req.body?.code ?? req.body?.resetCode ?? '').trim();
@@ -1162,7 +1117,7 @@ app.post('/api/auth/reset-password', async (req, res) => {
       });
     }
 
-    const dbData = readLocalDb();
+    const dbData = await loadDb();
     const studentIdx = dbData.students.findIndex(
       (s) => String(s.studentCode) === studentCode && s.isActive !== false
     );
@@ -1175,24 +1130,22 @@ app.post('/api/auth/reset-password', async (req, res) => {
     }
 
     const student = dbData.students[studentIdx];
-    const reqIdx = dbData.passwordResetRequests.findIndex(
-      (r) =>
-        String(r.studentId) === String(student.id) &&
-        r.status === 'APPROVED' &&
-        String(r.resetCode) === code
-    );
+    const resetReq = await prisma.passwordResetRequest.findFirst({
+      where: { studentId: student.id, status: 'APPROVED', resetCode: code }
+    });
 
-    if (reqIdx === -1) {
+    if (!resetReq) {
       return res.status(400).json({
         success: false,
         error: 'Verification code is invalid or expired. Request a new code from the Admin.'
       });
     }
 
-    const resetReq = dbData.passwordResetRequests[reqIdx];
     if (!resetReq.expiresAt || new Date() > new Date(resetReq.expiresAt)) {
-      dbData.passwordResetRequests[reqIdx] = { ...resetReq, status: 'EXPIRED' };
-      writeLocalDb(dbData);
+      await prisma.passwordResetRequest.update({
+        where: { id: resetReq.id },
+        data: { status: 'EXPIRED' }
+      });
       return res.status(400).json({
         success: false,
         error: 'Verification code is invalid or expired. Request a new code from the Admin.'
@@ -1207,19 +1160,14 @@ app.post('/api/auth/reset-password', async (req, res) => {
     }
 
     const passwordHash = await bcrypt.hash(newPassword, 10);
-    dbData.students[studentIdx] = {
-      ...student,
-      passwordHash,
-      mustChangePassword: false,
-      passwordChangedAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString()
-    };
-    dbData.passwordResetRequests[reqIdx] = {
-      ...resetReq,
-      status: 'USED',
-      usedAt: new Date().toISOString()
-    };
-    writeLocalDb(dbData);
+    await prisma.student.update({
+      where: { id: student.id },
+      data: { passwordHash, mustChangePassword: false, passwordChangedAt: new Date() }
+    });
+    await prisma.passwordResetRequest.update({
+      where: { id: resetReq.id },
+      data: { status: 'USED', usedAt: new Date() }
+    });
 
     return res.json({
       success: true,
@@ -1234,16 +1182,18 @@ app.post('/api/auth/reset-password', async (req, res) => {
 // ==========================================
 // ADMIN ROUTES
 // ==========================================
-app.get('/api/admin/password-resets', verifyToken, (req: any, res) => {
+app.get('/api/admin/password-resets', requireRole('admin'), async (req: any, res) => {
   try {
     if (String(req.user?.role || '').toLowerCase() !== 'admin') {
       return res.status(403).json({ success: false, error: 'Admin access only' });
     }
 
-    const dbData = readLocalDb();
-    const requests = dbData.passwordResetRequests
-      .filter((r) => r.status === 'PENDING' || r.status === 'APPROVED')
-      .map((r) => {
+    const dbData = await loadDb();
+    const openRequests = await prisma.passwordResetRequest.findMany({
+      where: { status: { in: ['PENDING', 'APPROVED'] } },
+      orderBy: { createdAt: 'desc' }
+    });
+    const requests = openRequests.map((r) => {
         const st = dbData.students.find((s) => String(s.id) === String(r.studentId));
         const enriched = st ? enrichStudentRelations(st, dbData) : null;
         return {
@@ -1268,31 +1218,28 @@ app.get('/api/admin/password-resets', verifyToken, (req: any, res) => {
   }
 });
 
-app.post('/api/admin/password-resets/:requestId/approve', verifyToken, (req: any, res) => {
+app.post('/api/admin/password-resets/:requestId/approve', requireRole('admin'), async (req: any, res) => {
   try {
     if (String(req.user?.role || '').toLowerCase() !== 'admin') {
       return res.status(403).json({ success: false, error: 'Admin access only' });
     }
 
     const requestId = String(req.params.requestId || '').trim();
-    const dbData = readLocalDb();
-    const reqIdx = dbData.passwordResetRequests.findIndex((r) => String(r.id) === requestId);
-    if (reqIdx === -1) {
+    const dbData = await loadDb();
+    const existingRequest = await prisma.passwordResetRequest.findUnique({
+      where: { id: requestId }
+    });
+    if (!existingRequest) {
       return res.status(404).json({ success: false, error: 'Recovery request not found' });
     }
 
     const resetCode = String(crypto.randomInt(100000, 1000000));
     const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
 
-    dbData.passwordResetRequests[reqIdx] = {
-      ...dbData.passwordResetRequests[reqIdx],
-      status: 'APPROVED',
-      resetCode,
-      expiresAt
-    };
-    writeLocalDb(dbData);
-
-    const updated = dbData.passwordResetRequests[reqIdx];
+    const updated = await prisma.passwordResetRequest.update({
+      where: { id: requestId },
+      data: { status: 'APPROVED', resetCode, expiresAt: new Date(expiresAt) }
+    });
     const st = dbData.students.find((s) => String(s.id) === String(updated.studentId));
 
     return res.json({
@@ -1317,7 +1264,7 @@ const handleUpdateTeacher = async (req: any, res: any) => {
       return res.status(400).json({ success: false, error: 'Teacher ID is required' });
     }
 
-    const dbData = readLocalDb();
+    const dbData = await loadDb();
     const tIdx = dbData.teachers.findIndex((t) => String(t.id) === teacherId);
     if (tIdx === -1) {
       return res.status(404).json({ success: false, error: 'Teacher not found' });
@@ -1340,8 +1287,15 @@ const handleUpdateTeacher = async (req: any, res: any) => {
       updateData.passwordHash = await bcrypt.hash(newPassword, 10);
     }
 
-    dbData.teachers[tIdx] = updateData;
-    writeLocalDb(dbData);
+    await prisma.teacher.update({
+      where: { id: teacherId },
+      data: {
+        name: updateData.name,
+        username: updateData.username,
+        email: updateData.email,
+        passwordHash: updateData.passwordHash
+      }
+    });
 
     return res.json({
       success: true,
@@ -1361,14 +1315,14 @@ const handleUpdateTeacher = async (req: any, res: any) => {
   }
 };
 
-app.put('/api/admin/teachers/:id', verifyToken, handleUpdateTeacher);
-app.patch('/api/admin/teachers/:id', verifyToken, handleUpdateTeacher);
-app.post('/api/admin/teachers/:id/change-password', verifyToken, handleUpdateTeacher);
-app.post('/api/admin/teachers/:id/reset-password', verifyToken, handleUpdateTeacher);
+app.put('/api/admin/teachers/:id', requireRole('admin'), handleUpdateTeacher);
+app.patch('/api/admin/teachers/:id', requireRole('admin'), handleUpdateTeacher);
+app.post('/api/admin/teachers/:id/change-password', requireRole('admin'), handleUpdateTeacher);
+app.post('/api/admin/teachers/:id/reset-password', requireRole('admin'), handleUpdateTeacher);
 
-app.get('/api/state/admin', verifyToken, (_req, res) => {
+app.get('/api/state/admin', requireRole('admin'), async (_req, res) => {
   try {
-    const dbData = readLocalDb();
+    const dbData = await loadDb();
 
     const teachers = dbData.teachers.map((t) => ({
       id: t.id,
@@ -1394,7 +1348,7 @@ app.get('/api/state/admin', verifyToken, (_req, res) => {
         teacher: teacher
           ? { id: teacher.id, name: teacher.name, username: teacher.username }
           : null,
-        students: subStudents
+        students: subStudents.map(withoutSecrets)
       };
     });
 
@@ -1411,15 +1365,20 @@ app.get('/api/state/admin', verifyToken, (_req, res) => {
         teacher: teacher
           ? { id: teacher.id, name: teacher.name, username: teacher.username }
           : null,
-        students: secStudents,
+        students: secStudents.map(withoutSecrets),
         schedules: secSchedules
       };
     });
 
     const activeStudentIds = new Set(activeStudents.map((s) => String(s.id)));
-    const records = dbData.attendanceRecords
-      .filter((r) => activeStudentIds.has(String(r.studentId)))
-      .slice(0, 500);
+    const records = (
+      await prisma.attendanceRecord.findMany({
+        where: { studentId: { in: [...activeStudentIds] } },
+        include: recordInclude,
+        orderBy: { createdAt: 'desc' },
+        take: 500
+      })
+    ).map(formatRecord);
 
     return res.json({
       success: true,
@@ -1435,7 +1394,7 @@ app.get('/api/state/admin', verifyToken, (_req, res) => {
   }
 });
 
-app.post('/api/admin/teachers', verifyToken, async (req, res) => {
+app.post('/api/admin/teachers', requireRole('admin'), async (req, res) => {
   try {
     const name = String(req.body?.name || '').trim();
     const username = String(req.body?.username || name).trim();
@@ -1448,7 +1407,7 @@ app.post('/api/admin/teachers', verifyToken, async (req, res) => {
       return res.status(400).json({ success: false, error: 'Name and username are required' });
     }
 
-    const dbData = readLocalDb();
+    const dbData = await loadDb();
     const existingIdx = dbData.teachers.findIndex(
       (t) =>
         String(t.username || '').toLowerCase() === username.toLowerCase() ||
@@ -1465,8 +1424,14 @@ app.post('/api/admin/teachers', verifyToken, async (req, res) => {
       if (rawPassword) {
         updatePayload.passwordHash = await bcrypt.hash(rawPassword, 10);
       }
-      dbData.teachers[existingIdx] = updatePayload;
-      writeLocalDb(dbData);
+      await prisma.teacher.update({
+        where: { id: existingTeacher.id },
+        data: {
+          name: updatePayload.name,
+          email: updatePayload.email,
+          passwordHash: updatePayload.passwordHash
+        }
+      });
 
       return res.json({
         success: true,
@@ -1482,20 +1447,12 @@ app.post('/api/admin/teachers', verifyToken, async (req, res) => {
     }
 
     const id = generateUnique6DigitId('teacher', dbData);
-    const passwordToHash = rawPassword || id;
+    const passwordToHash = rawPassword || randomPassword();
     const passwordHash = await bcrypt.hash(passwordToHash, 10);
 
-    const teacher = {
-      id,
-      name,
-      username,
-      email,
-      passwordHash,
-      photo: '',
-      createdAt: new Date().toISOString()
-    };
-    dbData.teachers.unshift(teacher);
-    writeLocalDb(dbData);
+    const teacher = await prisma.teacher.create({
+      data: { id, name, username, email, passwordHash, photo: '' }
+    });
 
     return res.json({
       success: true,
@@ -1516,12 +1473,12 @@ app.post('/api/admin/teachers', verifyToken, async (req, res) => {
   }
 });
 
-app.delete('/api/admin/teachers/:id', verifyToken, (req, res) => {
+app.delete('/api/admin/teachers/:id', requireRole('admin'), async (req, res) => {
   try {
     const teacherId = String(req.params.id);
-    const dbData = readLocalDb();
-    dbData.teachers = dbData.teachers.filter((t) => String(t.id) !== teacherId);
-    writeLocalDb(dbData);
+    const teacher = await prisma.teacher.findUnique({ where: { id: teacherId } });
+    await prisma.teacher.deleteMany({ where: { id: teacherId } });
+    await deleteUnusedPhotos([teacher?.photo]);
     return res.json({ success: true });
   } catch (err: any) {
     console.error('DELETE /api/admin/teachers/:id error:', err);
@@ -1531,9 +1488,9 @@ app.delete('/api/admin/teachers/:id', verifyToken, (req, res) => {
   }
 });
 
-app.post('/api/admin/subjects/bulk', verifyToken, (req, res) => {
+app.post('/api/admin/subjects/bulk', requireRole('admin'), async (req, res) => {
   try {
-    const dbData = readLocalDb();
+    const dbData = await loadDb();
     const validTeacherId = resolveValidTeacherId(req.body?.teacherId, dbData);
     const rawSubjects = Array.isArray(req.body?.subjects)
       ? req.body.subjects.map((item: any) => (typeof item === 'string' ? item : item?.name))
@@ -1558,24 +1515,19 @@ app.post('/api/admin/subjects/bulk', verifyToken, (req, res) => {
         (s) => String(s.name || '').toLowerCase() === subName.toLowerCase()
       );
       if (idx !== -1) {
-        dbData.subjects[idx] = {
-          ...dbData.subjects[idx],
-          ...(validTeacherId ? { teacherId: validTeacherId } : {})
-        };
+        dbData.subjects[idx] = await prisma.subject.update({
+          where: { id: dbData.subjects[idx].id },
+          data: validTeacherId ? { teacherId: validTeacherId } : {}
+        });
         createdSubjects.push(dbData.subjects[idx]);
       } else {
-        const newSub = {
-          id: makeId('sub'),
-          name: subName,
-          teacherId: validTeacherId,
-          createdAt: new Date().toISOString()
-        };
+        const newSub = await prisma.subject.create({
+          data: { id: makeId('sub'), name: subName, teacherId: validTeacherId }
+        });
         dbData.subjects.unshift(newSub);
         createdSubjects.push(newSub);
       }
     }
-
-    writeLocalDb(dbData);
 
     return res.json({
       success: true,
@@ -1590,12 +1542,10 @@ app.post('/api/admin/subjects/bulk', verifyToken, (req, res) => {
   }
 });
 
-app.delete('/api/admin/subjects/:id', verifyToken, (req, res) => {
+app.delete('/api/admin/subjects/:id', requireRole('admin'), async (req, res) => {
   try {
     const subjectId = String(req.params.id);
-    const dbData = readLocalDb();
-    dbData.subjects = dbData.subjects.filter((s) => String(s.id) !== subjectId);
-    writeLocalDb(dbData);
+    await prisma.subject.deleteMany({ where: { id: subjectId } });
     return res.json({ success: true });
   } catch (err: any) {
     console.error('DELETE /api/admin/subjects/:id error:', err);
@@ -1605,23 +1555,22 @@ app.delete('/api/admin/subjects/:id', verifyToken, (req, res) => {
   }
 });
 
-app.put('/api/admin/subjects/:id/assign-teacher', verifyToken, (req, res) => {
+app.put('/api/admin/subjects/:id/assign-teacher', requireRole('admin'), async (req, res) => {
   try {
     const subjectId = String(req.params.id);
-    const dbData = readLocalDb();
+    const dbData = await loadDb();
     const validTeacherId = resolveValidTeacherId(req.body?.teacherId, dbData);
     const idx = dbData.subjects.findIndex((s) => String(s.id) === subjectId);
     if (idx === -1) {
       return res.status(404).json({ success: false, error: 'Subject not found' });
     }
 
-    dbData.subjects[idx] = {
-      ...dbData.subjects[idx],
-      teacherId: validTeacherId
-    };
-    writeLocalDb(dbData);
+    const subject = await prisma.subject.update({
+      where: { id: subjectId },
+      data: { teacherId: validTeacherId }
+    });
 
-    return res.json({ success: true, subject: dbData.subjects[idx] });
+    return res.json({ success: true, subject });
   } catch (err: any) {
     console.error('PUT /api/admin/subjects/:id/assign-teacher error:', err);
     return res
@@ -1630,24 +1579,26 @@ app.put('/api/admin/subjects/:id/assign-teacher', verifyToken, (req, res) => {
   }
 });
 
-app.post('/api/admin/students', verifyToken, async (req, res) => {
+app.post('/api/admin/students', requireRole('admin'), async (req, res) => {
   try {
     const name = String(req.body?.name ?? req.body?.fullName ?? '').trim();
     if (!name) {
       return res.status(400).json({ success: false, error: 'Student name is required' });
     }
 
-    const dbData = readLocalDb();
+    const dbData = await loadDb();
     const providedCode = String(req.body?.studentCode ?? '').trim();
     const desiredUsername = String(req.body?.username || name).trim();
     const email = req.body?.email ? String(req.body.email).trim() : null;
     const teacherId = resolveValidTeacherId(req.body?.teacherId, dbData);
     const rawSubjectId = req.body?.subjectId ? String(req.body.subjectId).trim() : null;
     const sectionId = req.body?.sectionId ? String(req.body.sectionId).trim() : null;
-    const photoUrl =
-      typeof req.body?.photoUrl === 'string' && req.body.photoUrl.trim()
-        ? req.body.photoUrl.trim()
-        : null;
+    const rawPhoto =
+      typeof req.body?.photoUrl === 'string' ? req.body.photoUrl.trim() : '';
+    if (isBadPhoto(rawPhoto)) {
+      return res.status(400).json({ success: false, error: 'Photo must be a JPEG, PNG or WebP image.' });
+    }
+    const photoUrl = (await savePhoto(rawPhoto)) || null;
 
     const validSubjectId =
       rawSubjectId && dbData.subjects.some((sub) => String(sub.id) === rawSubjectId)
@@ -1666,17 +1617,17 @@ app.post('/api/admin/students', verifyToken, async (req, res) => {
 
     if (existingIdx !== -1) {
       const existingStudent = dbData.students[existingIdx];
-      dbData.students[existingIdx] = {
-        ...existingStudent,
+      dbData.students[existingIdx] = await prisma.student.update({
+      where: { id: dbData.students[existingIdx].id },
+      data: {
         name: existingStudent.name || name,
         isActive: true,
         ...(teacherId ? { teacherId } : {}),
         ...(validSubjectId ? { subjectId: validSubjectId } : {}),
         ...(validSectionId ? { sectionId: validSectionId } : {}),
-        ...(photoUrl ? { photoUrl, isVerified: true } : {}),
-        updatedAt: new Date().toISOString()
-      };
-      writeLocalDb(dbData);
+        ...(photoUrl ? { photoUrl, isVerified: true } : {})
+      }
+    });
 
       const enriched = enrichStudentRelations(dbData.students[existingIdx], dbData);
       return res.json({
@@ -1694,7 +1645,7 @@ app.post('/api/admin/students', verifyToken, async (req, res) => {
         ? providedCode
         : generateUnique6DigitId('student', dbData);
 
-    const tempPassword = String(req.body?.password || studentCode).trim();
+    const tempPassword = randomPassword();
     const passwordHash = await bcrypt.hash(tempPassword, 10);
 
     const usernameExists = dbData.students.some(
@@ -1704,7 +1655,8 @@ app.post('/api/admin/students', verifyToken, async (req, res) => {
       ? `${desiredUsername} (${studentCode})`
       : desiredUsername;
 
-    const createdStudent = {
+    const createdStudent = await prisma.student.create({
+      data: {
       id: makeId('stu'),
       studentCode,
       name,
@@ -1718,13 +1670,9 @@ app.post('/api/admin/students', verifyToken, async (req, res) => {
       photoUrl,
       teacherId,
       subjectId: validSubjectId,
-      sectionId: validSectionId,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString()
-    };
-
-    dbData.students.unshift(createdStudent);
-    writeLocalDb(dbData);
+      sectionId: validSectionId
+      }
+    });
 
     const enriched = enrichStudentRelations(createdStudent, dbData);
     return res.json({
@@ -1745,10 +1693,10 @@ app.post('/api/admin/students', verifyToken, async (req, res) => {
   }
 });
 
-app.delete('/api/admin/students/:id', verifyToken, (req, res) => {
+app.delete('/api/admin/students/:id', requireRole('admin'), async (req, res) => {
   try {
     const key = String(req.params.id).trim();
-    const dbData = readLocalDb();
+    const dbData = await loadDb();
     const existing = dbData.students.find(
       (s) => String(s.id) === key || String(s.studentCode) === key
     );
@@ -1756,14 +1704,13 @@ app.delete('/api/admin/students/:id', verifyToken, (req, res) => {
       return res.status(404).json({ success: false, error: 'Student not found' });
     }
 
-    dbData.students = dbData.students.filter((s) => String(s.id) !== String(existing.id));
-    dbData.attendanceRecords = dbData.attendanceRecords.filter(
-      (r) => String(r.studentId) !== String(existing.id)
-    );
-    dbData.passwordResetRequests = dbData.passwordResetRequests.filter(
-      (r) => String(r.studentId) !== String(existing.id)
-    );
-    writeLocalDb(dbData);
+    const records = await prisma.attendanceRecord.findMany({
+      where: { studentId: existing.id },
+      select: { photoUrl: true }
+    });
+    // attendance records and reset requests are removed by cascade
+    await prisma.student.delete({ where: { id: existing.id } });
+    await deleteUnusedPhotos([existing.photoUrl, ...records.map((r) => r.photoUrl)]);
 
     return res.json({
       success: true,
@@ -1777,11 +1724,11 @@ app.delete('/api/admin/students/:id', verifyToken, (req, res) => {
   }
 });
 
-app.put('/api/admin/students/:id/enroll-subject', verifyToken, (req, res) => {
+app.put('/api/admin/students/:id/enroll-subject', requireRole('admin'), async (req, res) => {
   try {
     const key = String(req.params.id).trim();
     const rawSubjectId = req.body?.subjectId ? String(req.body.subjectId).trim() : null;
-    const dbData = readLocalDb();
+    const dbData = await loadDb();
 
     const idx = dbData.students.findIndex(
       (s) => String(s.id) === key || String(s.studentCode) === key
@@ -1795,12 +1742,10 @@ app.put('/api/admin/students/:id/enroll-subject', verifyToken, (req, res) => {
         ? rawSubjectId
         : null;
 
-    dbData.students[idx] = {
-      ...dbData.students[idx],
-      subjectId: validSubjectId,
-      updatedAt: new Date().toISOString()
-    };
-    writeLocalDb(dbData);
+    dbData.students[idx] = await prisma.student.update({
+      where: { id: dbData.students[idx].id },
+      data: { subjectId: validSubjectId }
+    });
 
     const enriched = enrichStudentRelations(dbData.students[idx], dbData);
     return res.json({ success: true, student: formatStudentResponse(enriched) });
@@ -1812,7 +1757,7 @@ app.put('/api/admin/students/:id/enroll-subject', verifyToken, (req, res) => {
   }
 });
 
-app.post('/api/admin/assign-student-teacher', verifyToken, (req, res) => {
+app.post('/api/admin/assign-student-teacher', requireRole('admin'), async (req, res) => {
   try {
     const key = String(req.body?.studentId || req.body?.studentCode || '').trim();
     const rawSubjectId = req.body?.subjectId ? String(req.body.subjectId).trim() : '';
@@ -1823,7 +1768,7 @@ app.post('/api/admin/assign-student-teacher', verifyToken, (req, res) => {
       return res.status(400).json({ success: false, error: 'Student ID or code is required' });
     }
 
-    const dbData = readLocalDb();
+    const dbData = await loadDb();
     const validTeacherId = resolveValidTeacherId(req.body?.teacherId, dbData);
     const idx = dbData.students.findIndex(
       (s) => String(s.id) === key || String(s.studentCode) === key
@@ -1842,12 +1787,9 @@ app.post('/api/admin/assign-student-teacher', verifyToken, (req, res) => {
       if (existingSub) {
         validSubjectId = existingSub.id;
       } else {
-        const createdSub = {
-          id: makeId('sub'),
-          name: subjectName,
-          teacherId: validTeacherId,
-          createdAt: new Date().toISOString()
-        };
+        const createdSub = await prisma.subject.create({
+          data: { id: makeId('sub'), name: subjectName, teacherId: validTeacherId }
+        });
         dbData.subjects.unshift(createdSub);
         validSubjectId = createdSub.id;
       }
@@ -1858,14 +1800,14 @@ app.post('/api/admin/assign-student-teacher', verifyToken, (req, res) => {
       validSectionId = rawSectionId;
     }
 
-    dbData.students[idx] = {
-      ...dbData.students[idx],
-      ...(validTeacherId ? { teacherId: validTeacherId } : {}),
-      ...(validSubjectId ? { subjectId: validSubjectId } : {}),
-      ...(validSectionId ? { sectionId: validSectionId } : {}),
-      updatedAt: new Date().toISOString()
-    };
-    writeLocalDb(dbData);
+    dbData.students[idx] = await prisma.student.update({
+      where: { id: dbData.students[idx].id },
+      data: {
+        ...(validTeacherId ? { teacherId: validTeacherId } : {}),
+        ...(validSubjectId ? { subjectId: validSubjectId } : {}),
+        ...(validSectionId ? { sectionId: validSectionId } : {})
+      }
+    });
 
     const enriched = enrichStudentRelations(dbData.students[idx], dbData);
     return res.json({ success: true, student: formatStudentResponse(enriched) });
@@ -1880,14 +1822,14 @@ app.post('/api/admin/assign-student-teacher', verifyToken, (req, res) => {
 // ==========================================
 // TEACHER & PUBLIC ROUTES
 // ==========================================
-app.get('/api/state/teacher', verifyToken, (req: any, res) => {
+app.get('/api/state/teacher', requireRole('teacher'), async (req: any, res) => {
   try {
     const teacherId = String(req.user?.id || '').trim();
     if (!teacherId) {
       return res.status(400).json({ success: false, error: 'Teacher ID is required' });
     }
 
-    const dbData = readLocalDb();
+    const dbData = await loadDb();
     const teacherRecord = dbData.teachers.find((t) => String(t.id) === teacherId) || null;
     const activeStudents = dbData.students.filter((s) => s.isActive !== false);
 
@@ -1895,7 +1837,9 @@ app.get('/api/state/teacher', verifyToken, (req: any, res) => {
       .filter((sub) => String(sub.teacherId || '') === teacherId)
       .map((sub) => ({
         ...sub,
-        students: activeStudents.filter((st) => String(st.subjectId || '') === String(sub.id))
+        students: activeStudents
+          .filter((st) => String(st.subjectId || '') === String(sub.id))
+          .map(withoutSecrets)
       }));
 
     const sections = dbData.sections
@@ -1905,7 +1849,9 @@ app.get('/api/state/teacher', verifyToken, (req: any, res) => {
         return {
           ...sec,
           subject: sub ? { id: sub.id, name: sub.name } : null,
-          students: activeStudents.filter((st) => String(st.sectionId || '') === String(sec.id)),
+          students: activeStudents
+            .filter((st) => String(st.sectionId || '') === String(sec.id))
+            .map(withoutSecrets),
           schedules: dbData.schedules.filter((sch) => String(sch.sectionId) === String(sec.id))
         };
       });
@@ -1934,11 +1880,17 @@ app.get('/api/state/teacher', verifyToken, (req: any, res) => {
     );
 
     const activeStudentIds = new Set(activeStudents.map((s) => String(s.id)));
-    const records = dbData.attendanceRecords
-      .filter(
-        (r) => sectionIds.has(String(r.sectionId)) && activeStudentIds.has(String(r.studentId))
-      )
-      .slice(0, 500);
+    const records = (
+      await prisma.attendanceRecord.findMany({
+        where: {
+          sectionId: { in: [...sectionIds] },
+          studentId: { in: [...activeStudentIds] }
+        },
+        include: recordInclude,
+        orderBy: { createdAt: 'desc' },
+        take: 500
+      })
+    ).map(formatRecord);
 
     return res.json({
       success: true,
@@ -1966,79 +1918,78 @@ app.get('/api/state/teacher', verifyToken, (req: any, res) => {
   }
 });
 
-app.get('/api/state/public', (_req, res) => {
+app.get('/api/state/public', async (_req, res) => {
   try {
-    const dbData = readLocalDb();
-    const subjects = dbData.subjects.map((sub) => {
-      const t = dbData.teachers.find((item) => String(item.id) === String(sub.teacherId || ''));
-      return {
-        ...sub,
-        teacher: t
-          ? { id: t.id, name: t.name, username: t.username, photo: t.photo || t.photoUrl || '' }
-          : null
-      };
-    });
+    const dbData = await loadDb();
+    const publicTeacher = (id: unknown) => {
+      const t = dbData.teachers.find((item) => item.id === id);
+      return t ? { id: t.id, name: t.name, photo: t.photo || '' } : null;
+    };
+    const publicSubject = (id: unknown) => {
+      const sub = dbData.subjects.find((item) => item.id === id);
+      return sub ? { id: sub.id, name: sub.name, teacherId: sub.teacherId } : null;
+    };
 
-    const sections = dbData.sections.map((sec) => {
-      const t = dbData.teachers.find((item) => String(item.id) === String(sec.teacherId || ''));
-      const sub = dbData.subjects.find((item) => String(item.id) === String(sec.subjectId || ''));
-      return {
-        ...sec,
-        teacher: t
-          ? { id: t.id, name: t.name, username: t.username, photo: t.photo || t.photoUrl || '' }
-          : null,
-        subject: sub ? { id: sub.id, name: sub.name } : null,
-        schedules: dbData.schedules.filter((sch) => String(sch.sectionId) === String(sec.id))
-      };
-    });
+    const subjects = dbData.subjects.map((sub) => ({
+      ...publicSubject(sub.id),
+      teacher: publicTeacher(sub.teacherId)
+    }));
 
-    const rawStudents = dbData.students.filter((s) => s.isActive !== false);
-    const formattedStudents = rawStudents.map((st) => {
-      const resolved = resolveFullStudentAssignment(st, dbData);
-      return {
-        ...formatStudentResponse(resolved.mergedStudent),
-        sectionName: resolved.sectionName,
-        subjectName: resolved.subjectName,
-        roomName: resolved.roomName,
-        teacher: resolved.teacher,
-        assignedTeachers: resolved.assignedTeachers
-      };
-    });
+    const sections = dbData.sections.map((sec) => ({
+      ...sec,
+      teacher: publicTeacher(sec.teacherId),
+      subject: publicSubject(sec.subjectId),
+      schedules: dbData.schedules.filter((sch) => sch.sectionId === sec.id)
+    }));
 
-    return res.json({
-      success: true,
-      subjects,
-      sections,
-      students: formattedStudents
-    });
+    // No student codes, photos, emails or usernames without signing in
+    const students = dbData.students
+      .filter((s) => s.isActive !== false)
+      .map((st) => {
+        const resolved = resolveFullStudentAssignment(st, dbData);
+        const teacher = publicTeacher(resolved.mergedStudent.teacherId);
+        return {
+          id: st.id,
+          name: st.name,
+          teacherId: resolved.mergedStudent.teacherId,
+          subjectId: resolved.mergedStudent.subjectId,
+          sectionId: resolved.mergedStudent.sectionId,
+          sectionName: resolved.sectionName,
+          subjectName: resolved.subjectName,
+          roomName: resolved.roomName,
+          teacher,
+          assignedTeachers: teacher ? [teacher] : []
+        };
+      });
+
+    return res.json({ success: true, subjects, sections, students });
   } catch (err) {
     console.error('GET /api/state/public error:', err);
     return res.status(500).json({ success: false, error: 'Failed to load public state' });
   }
 });
 
-app.post('/api/auth/logout', (_req, res) => {
+app.post('/api/auth/logout', async (_req, res) => {
   return res.json({ success: true, message: 'Logged out' });
 });
 
-app.put('/api/teacher/profile', verifyToken, (req: any, res) => {
+app.put('/api/teacher/profile', requireRole('teacher'), async (req: any, res) => {
   try {
     const teacherId = String(req.user?.id || '');
     const photoValue = String(req.body?.photoUrl ?? req.body?.avatar ?? req.body?.photo ?? '');
-    const dbData = readLocalDb();
-    const idx = dbData.teachers.findIndex((t) => String(t.id) === teacherId);
-    if (idx === -1) {
+    const existing = await prisma.teacher.findUnique({ where: { id: teacherId } });
+    if (!existing) {
       return res.status(404).json({ success: false, error: 'Teacher not found' });
     }
+    if (isBadPhoto(photoValue)) {
+      return res.status(400).json({ success: false, error: 'Photo must be a JPEG, PNG or WebP image.' });
+    }
 
-    dbData.teachers[idx] = {
-      ...dbData.teachers[idx],
-      photo: photoValue,
-      photoUrl: photoValue
-    };
-    writeLocalDb(dbData);
-
-    const updated = dbData.teachers[idx];
+    const updated = await prisma.teacher.update({
+      where: { id: teacherId },
+      data: { photo: await savePhoto(photoValue) }
+    });
+    await deleteUnusedPhotos([existing.photo]);
     return res.json({
       success: true,
       user: {
@@ -2058,11 +2009,10 @@ app.put('/api/teacher/profile', verifyToken, (req: any, res) => {
   }
 });
 
-app.post('/api/sections', verifyToken, (req: any, res) => {
+app.post('/api/sections', requireRole('teacher'), async (req: any, res) => {
   try {
-    const teacherId = String(req.user?.id || '');
     const name = String(req.body?.name || '').trim();
-    const subjectId = req.body?.subjectId ? String(req.body.subjectId).trim() : null;
+    const requestedSubjectId = req.body?.subjectId ? String(req.body.subjectId).trim() : null;
     const room = String(req.body?.room || '').trim();
     const date = String(req.body?.date || new Date().toISOString().split('T')[0]).trim();
     const startTime = String(req.body?.startTime || '08:00').trim();
@@ -2074,7 +2024,10 @@ app.post('/api/sections', verifyToken, (req: any, res) => {
       return res.status(400).json({ success: false, error: 'Section name is required' });
     }
 
-    const dbData = readLocalDb();
+    const dbData = await loadDb();
+    const teacherId = resolveValidTeacherId(req.user?.id, dbData);
+    const subjectId =
+      dbData.subjects.find((s) => String(s.id) === requestedSubjectId)?.id || null;
     const sectionId = makeId('sec');
     const initialSchedule = {
       id: makeId('sch'),
@@ -2095,13 +2048,13 @@ app.post('/api/sections', verifyToken, (req: any, res) => {
       startTime,
       endTime,
       absentCutoffTime,
-      requireTeacherApproval,
-      createdAt: new Date().toISOString()
+      requireTeacherApproval
     };
 
-    dbData.sections.unshift(newSection);
-    dbData.schedules.unshift(initialSchedule);
-    writeLocalDb(dbData);
+    await prisma.$transaction([
+      prisma.section.create({ data: newSection }),
+      prisma.sectionSchedule.create({ data: initialSchedule })
+    ]);
 
     const sub = dbData.subjects.find((s) => String(s.id) === String(subjectId || ''));
     return res.json({
@@ -2121,17 +2074,12 @@ app.post('/api/sections', verifyToken, (req: any, res) => {
   }
 });
 
-app.delete('/api/sections/:id', verifyToken, (req, res) => {
+app.delete('/api/sections/:id', requireRole('teacher', 'admin'), async (req, res) => {
   try {
+    if (!(await canManageSection(req.user, req.params.id))) return forbidden(res);
     const sectionId = String(req.params.id);
-    const dbData = readLocalDb();
-    dbData.schedules = dbData.schedules.filter((sch) => String(sch.sectionId) !== sectionId);
-    dbData.qrSessions = dbData.qrSessions.filter((qr) => String(qr.sectionId) !== sectionId);
-    dbData.students = dbData.students.map((st) =>
-      String(st.sectionId || '') === sectionId ? { ...st, sectionId: null } : st
-    );
-    dbData.sections = dbData.sections.filter((sec) => String(sec.id) !== sectionId);
-    writeLocalDb(dbData);
+    // schedules and QR sessions cascade; students and records are unlinked
+    await prisma.section.deleteMany({ where: { id: sectionId } });
     return res.json({ success: true });
   } catch (err: any) {
     console.error('DELETE /api/sections/:id error:', err);
@@ -2141,23 +2089,23 @@ app.delete('/api/sections/:id', verifyToken, (req, res) => {
   }
 });
 
-app.put('/api/sections/:id/toggle-verification', verifyToken, (req, res) => {
+app.put('/api/sections/:id/toggle-verification', requireRole('teacher', 'admin'), async (req, res) => {
   try {
+    if (!(await canManageSection(req.user, req.params.id))) return forbidden(res);
     const sectionId = String(req.params.id);
     const requireTeacherApproval = Boolean(req.body?.requireTeacherApproval);
-    const dbData = readLocalDb();
+    const dbData = await loadDb();
     const idx = dbData.sections.findIndex((s) => String(s.id) === sectionId);
     if (idx === -1) {
       return res.status(404).json({ success: false, error: 'Section not found' });
     }
 
-    dbData.sections[idx] = {
-      ...dbData.sections[idx],
-      requireTeacherApproval
-    };
-    writeLocalDb(dbData);
+    const section = await prisma.section.update({
+      where: { id: sectionId },
+      data: { requireTeacherApproval }
+    });
 
-    return res.json({ success: true, section: dbData.sections[idx] });
+    return res.json({ success: true, section });
   } catch (err: any) {
     console.error('PUT /api/sections/:id/toggle-verification error:', err);
     return res
@@ -2166,8 +2114,9 @@ app.put('/api/sections/:id/toggle-verification', verifyToken, (req, res) => {
   }
 });
 
-app.post('/api/sections/:id/schedules', verifyToken, (req, res) => {
+app.post('/api/sections/:id/schedules', requireRole('teacher', 'admin'), async (req, res) => {
   try {
+    if (!(await canManageSection(req.user, req.params.id))) return forbidden(res);
     const sectionId = String(req.params.id);
     const date = String(req.body?.date || new Date().toISOString().split('T')[0]).trim();
     const room = String(req.body?.room || '').trim();
@@ -2175,7 +2124,11 @@ app.post('/api/sections/:id/schedules', verifyToken, (req, res) => {
     const absentCutoffTime = String(req.body?.absentCutoffTime || '08:30').trim();
     const endTime = String(req.body?.endTime || '17:00').trim();
 
-    const dbData = readLocalDb();
+    const section = await prisma.section.findUnique({ where: { id: sectionId } });
+    if (!section) {
+      return res.status(404).json({ success: false, error: 'Section not found' });
+    }
+
     const schedule = {
       id: makeId('sch'),
       sectionId,
@@ -2185,8 +2138,7 @@ app.post('/api/sections/:id/schedules', verifyToken, (req, res) => {
       absentCutoffTime,
       endTime
     };
-    dbData.schedules.unshift(schedule);
-    writeLocalDb(dbData);
+    await prisma.sectionSchedule.create({ data: schedule });
 
     return res.json({ success: true, schedule });
   } catch (err: any) {
@@ -2197,36 +2149,35 @@ app.post('/api/sections/:id/schedules', verifyToken, (req, res) => {
   }
 });
 
-app.delete('/api/schedules/:id', verifyToken, (req, res) => {
+app.delete('/api/schedules/clear', requireRole('teacher', 'admin'), async (req: any, res) => {
   try {
-    const scheduleId = String(req.params.id);
-    const dbData = readLocalDb();
-    dbData.schedules = dbData.schedules.filter((sch) => String(sch.id) !== scheduleId);
-    writeLocalDb(dbData);
+    await prisma.sectionSchedule.deleteMany({
+      where: req.user.role === 'admin' ? {} : { section: { teacherId: String(req.user.id) } }
+    });
     return res.json({ success: true });
-  } catch (err: any) {
-    console.error('DELETE /api/schedules/:id error:', err);
-    return res
-      .status(500)
-      .json({ success: false, error: err?.message || 'Failed to delete schedule' });
-  }
-});
-
-app.delete('/api/schedules/clear', verifyToken, (_req, res) => {
-  try {
-    const dbData = readLocalDb();
-    dbData.schedules = [];
-    writeLocalDb(dbData);
-    return res.json({ success: true });
-  } catch (err: any) {
+  } catch (err) {
     console.error('DELETE /api/schedules/clear error:', err);
-    return res
-      .status(500)
-      .json({ success: false, error: err?.message || 'Failed to clear schedule logs' });
+    return res.status(500).json({ success: false, error: 'Failed to clear schedule logs' });
   }
 });
 
-app.put('/api/teacher/students/:studentId/assign-section', verifyToken, (req, res) => {
+app.delete('/api/schedules/:id', requireRole('teacher', 'admin'), async (req: any, res) => {
+  try {
+    const schedule = await prisma.sectionSchedule.findUnique({
+      where: { id: String(req.params.id) }
+    });
+    if (schedule) {
+      if (!(await canManageSection(req.user, schedule.sectionId))) return forbidden(res);
+      await prisma.sectionSchedule.delete({ where: { id: schedule.id } });
+    }
+    return res.json({ success: true });
+  } catch (err) {
+    console.error('DELETE /api/schedules/:id error:', err);
+    return res.status(500).json({ success: false, error: 'Failed to delete schedule' });
+  }
+});
+
+app.put('/api/teacher/students/:studentId/assign-section', requireRole('teacher'), async (req, res) => {
   try {
     const rawStudentKey = String(req.params.studentId || '').trim();
     const sectionId = req.body?.sectionId ? String(req.body.sectionId).trim() : null;
@@ -2235,7 +2186,7 @@ app.put('/api/teacher/students/:studentId/assign-section', verifyToken, (req, re
       return res.status(400).json({ success: false, error: 'Student ID or code is required' });
     }
 
-    const dbData = readLocalDb();
+    const dbData = await loadDb();
     const idx = dbData.students.findIndex(
       (s) => String(s.id) === rawStudentKey || String(s.studentCode) === rawStudentKey
     );
@@ -2244,12 +2195,25 @@ app.put('/api/teacher/students/:studentId/assign-section', verifyToken, (req, re
       return res.status(404).json({ success: false, error: 'Student not found' });
     }
 
-    dbData.students[idx] = {
-      ...dbData.students[idx],
-      sectionId,
-      updatedAt: new Date().toISOString()
-    };
-    writeLocalDb(dbData);
+    if (sectionId && !dbData.sections.some((s) => String(s.id) === sectionId)) {
+      return res.status(404).json({ success: false, error: 'Section not found' });
+    }
+
+    const target = dbData.students[idx];
+    const mine = (list: any[], id: unknown) =>
+      list.some((item) => item.id === id && item.teacherId === String((req as any).user.id));
+    const isMyStudent =
+      target.teacherId === String((req as any).user.id) ||
+      mine(dbData.sections, target.sectionId) ||
+      mine(dbData.subjects, target.subjectId);
+    if (!isMyStudent || (sectionId && !mine(dbData.sections, sectionId))) {
+      return res.status(403).json({ success: false, error: 'Access Denied' });
+    }
+
+    dbData.students[idx] = await prisma.student.update({
+      where: { id: dbData.students[idx].id },
+      data: { sectionId }
+    });
 
     const enriched = enrichStudentRelations(dbData.students[idx], dbData);
     return res.json({
@@ -2264,7 +2228,7 @@ app.put('/api/teacher/students/:studentId/assign-section', verifyToken, (req, re
   }
 });
 
-app.post('/api/teacher/approve-attendance', verifyToken, (req, res) => {
+app.post('/api/teacher/approve-attendance', requireRole('teacher'), async (req: any, res) => {
   try {
     const recordId = String(req.body?.recordId || '').trim();
     const status = String(req.body?.status || 'Present').trim();
@@ -2273,19 +2237,22 @@ app.post('/api/teacher/approve-attendance', verifyToken, (req, res) => {
       return res.status(400).json({ success: false, error: 'Record ID is required' });
     }
 
-    const dbData = readLocalDb();
-    const idx = dbData.attendanceRecords.findIndex((r) => String(r.id) === recordId);
-    if (idx === -1) {
+    const existing = await prisma.attendanceRecord.findUnique({ where: { id: recordId } });
+    if (!existing) {
       return res.status(404).json({ success: false, error: 'Attendance record not found' });
     }
 
-    dbData.attendanceRecords[idx] = {
-      ...dbData.attendanceRecords[idx],
-      status
-    };
-    writeLocalDb(dbData);
+    if (!(await canManageSection(req.user, existing.sectionId))) return forbidden(res);
 
-    return res.json({ success: true, record: dbData.attendanceRecords[idx] });
+    const record = formatRecord(
+      await prisma.attendanceRecord.update({
+        where: { id: recordId },
+        data: { status },
+        include: recordInclude
+      })
+    );
+
+    return res.json({ success: true, record });
   } catch (err: any) {
     console.error('POST /api/teacher/approve-attendance error:', err);
     return res
@@ -2294,27 +2261,17 @@ app.post('/api/teacher/approve-attendance', verifyToken, (req, res) => {
   }
 });
 
-app.delete('/api/attendance/logs/clear', verifyToken, (req: any, res) => {
+app.delete('/api/attendance/logs/clear', verifyToken, async (req: any, res) => {
   try {
     const role = String(req.user?.role || '').toLowerCase();
     if (role !== 'admin' && role !== 'teacher') {
       return res.status(403).json({ success: false, error: 'Forbidden: Insufficient role' });
     }
 
-    const dbData = readLocalDb();
-    if (role === 'admin') {
-      dbData.attendanceRecords = [];
-    } else {
-      const ownedSectionIds = new Set(
-        dbData.sections
-          .filter((sec) => String(sec.teacherId || '') === String(req.user.id))
-          .map((sec) => String(sec.id))
-      );
-      dbData.attendanceRecords = dbData.attendanceRecords.filter(
-        (rec) => !ownedSectionIds.has(String(rec.sectionId))
-      );
-    }
-    writeLocalDb(dbData);
+    const where = role === 'admin' ? {} : { section: { teacherId: String(req.user.id) } };
+    const records = await prisma.attendanceRecord.findMany({ where, select: { photoUrl: true } });
+    await prisma.attendanceRecord.deleteMany({ where });
+    await deleteUnusedPhotos(records.map((r) => r.photoUrl));
 
     return res.json({ success: true });
   } catch (err: any) {
@@ -2331,7 +2288,7 @@ app.delete('/api/attendance/logs/clear', verifyToken, (req: any, res) => {
 const distDir = path.join(process.cwd(), 'dist');
 if (fs.existsSync(distDir)) {
   app.use(express.static(distDir));
-  app.get('*', (req, res, next) => {
+  app.get('*', async (req, res, next) => {
     if (req.path.startsWith('/api')) return next();
     const indexFile = path.join(distDir, 'index.html');
     if (fs.existsSync(indexFile)) {
@@ -2346,6 +2303,13 @@ app.use((err: any, _req: any, res: any, _next: any) => {
   return res.status(500).json({ success: false, error: 'Internal server error' });
 });
 
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Server running on http://0.0.0.0:${PORT} (Local DB: ${LOCAL_DB_PATH})`);
-});
+Promise.all([prisma.$connect(), prepareStorage()])
+  .then(() => {
+    app.listen(PORT, '0.0.0.0', () => {
+      console.log(`Server running on http://0.0.0.0:${PORT} (PostgreSQL connected)`);
+    });
+  })
+  .catch((err) => {
+    console.error('Could not start. Check DATABASE_URL and the S3_* settings.', err);
+    process.exit(1);
+  });

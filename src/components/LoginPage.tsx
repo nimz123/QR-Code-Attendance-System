@@ -517,100 +517,12 @@ function applyStudentNewPasswordEverywhere(
   for (const idVal of identifiers) {
     const cleanId = String(idVal || '').trim();
     if (!cleanId) continue;
-    safeStorageSet(`student_pass_${cleanId}`, cleanNewPwd);
     safeStorageSet(`student_pass_updated_${cleanId}`, 'true');
   }
 
   try {
     window.dispatchEvent(new CustomEvent('student-password-updated'));
   } catch {}
-}
-
-function findLocalAccountLogin(
-  identifier: string,
-  enteredPassword: string,
-  selectedRole: AuthUser['role']
-): any | null {
-  if (typeof window === 'undefined') return null;
-  const q = normalizeText(identifier);
-  const pwd = String(enteredPassword || '').trim();
-  if (!q || !pwd) return null;
-
-  const targetKeys =
-    selectedRole === 'teacher' ? TEACHER_LOGIN_LIST_KEYS : STUDENT_LOGIN_LIST_KEYS;
-
-  const adminOverridePwd =
-    selectedRole === 'teacher' ? resolveLocalTeacherOverridePassword(identifier) : null;
-
-  for (const key of targetKeys) {
-    try {
-      const raw = localStorage.getItem(key);
-      if (!raw) continue;
-      const parsed = JSON.parse(raw);
-      const list = Array.isArray(parsed)
-        ? parsed
-        : Array.isArray(parsed?.teachers)
-        ? parsed.teachers
-        : Array.isArray(parsed?.students)
-        ? parsed.students
-        : Array.isArray(parsed?.users)
-        ? parsed.users
-        : [];
-
-      for (const item of list) {
-        if (!item || typeof item !== 'object') continue;
-        if (item.role && String(item.role).toLowerCase() !== selectedRole) continue;
-
-        const keys = [
-          item.id,
-          item.studentCode,
-          item.studentId,
-          item.username,
-          item.name,
-          item.fullName,
-          item.studentName,
-          item.email
-        ]
-          .map((v) => normalizeText(v))
-          .filter(Boolean);
-
-        if (!keys.includes(q)) continue;
-
-        if (selectedRole === 'teacher') {
-          const itemOverride =
-            adminOverridePwd ||
-            (item.passwordResetByAdminAt && typeof item.password === 'string'
-              ? item.password.trim()
-              : null);
-
-          if (itemOverride) {
-            if (pwd === itemOverride) {
-              return { ...item, role: 'teacher', password: itemOverride };
-            }
-            continue;
-          }
-        }
-
-        const candidates = getAccountPasswordCandidates(item);
-        if (candidates.includes(pwd)) {
-          return { ...item, role: selectedRole, password: pwd };
-        }
-      }
-    } catch {}
-  }
-
-  if (selectedRole === 'teacher' && adminOverridePwd && pwd === adminOverridePwd) {
-    return {
-      id: identifier.trim(),
-      name: identifier.trim(),
-      username: identifier.trim(),
-      role: 'teacher',
-      password: adminOverridePwd,
-      passwordResetByAdminAt: new Date().toISOString()
-    };
-  }
-
-  return null;
 }
 
 function findMatchingLocalTeacherByNameAndEmail(fullName: string, email: string): any | null {
@@ -1477,7 +1389,6 @@ export default function LoginPage({ onLoginSuccess, onBackToCheckin }: LoginProp
         userObj.username || userObj.name || userObj.fullName || userObj.studentName || ''
       ).trim(),
       role: (userObj.role || role) as AuthUser['role'],
-      password: cleanPasswordValue(userObj, password),
       ...(isStudent
         ? {
             faceVerified: hasStudentFaceVerification(userObj) || Boolean(userObj.isVerified),
@@ -1526,9 +1437,6 @@ export default function LoginPage({ onLoginSuccess, onBackToCheckin }: LoginProp
     setSuccessMessage('');
     setLightingCaution('');
 
-    const adminResetPassword =
-      role === 'teacher' ? resolveLocalTeacherOverridePassword(cleanIdentifier) : null;
-
     try {
       const { ok, data } = await apiFetch('/api/auth/login', {
         method: 'POST',
@@ -1544,11 +1452,6 @@ export default function LoginPage({ onLoginSuccess, onBackToCheckin }: LoginProp
       if (ok && data?.success && data?.user) {
         if (data.user.role !== role) {
           setErrorMessage('Access Denied for selected role.');
-          return;
-        }
-
-        if (role === 'teacher' && adminResetPassword && cleanPassword !== adminResetPassword) {
-          setErrorMessage('Invalid ID/username or password');
           return;
         }
 
@@ -1582,35 +1485,7 @@ export default function LoginPage({ onLoginSuccess, onBackToCheckin }: LoginProp
           }
         }
 
-        const finalUser =
-          role === 'teacher' && adminResetPassword
-            ? { ...data.user, password: adminResetPassword }
-            : data.user;
-
-        completeUserLogin(finalUser, data.token);
-        return;
-      }
-
-      const localMatch = findLocalAccountLogin(cleanIdentifier, cleanPassword, role);
-      if (localMatch) {
-        if (role === 'teacher' && adminResetPassword && cleanPassword !== adminResetPassword) {
-          setErrorMessage('Invalid ID/username or password');
-          return;
-        }
-
-        if (role === 'student') {
-          const inPending = isStudentInPendingFaceVerification(localMatch);
-          const needsEnroll = isStudentNeedsFaceEnrollment(localMatch);
-          if (inPending || needsEnroll) {
-            clearStudentFaceVerification(localMatch);
-            setPendingFaceMode(inPending ? 'PENDING_VERIFY' : 'ENROLL');
-            setPendingStudentData({ user: localMatch });
-            setNeedsVerification(true);
-            return;
-          }
-        }
-
-        completeUserLogin(localMatch);
+        completeUserLogin(data.user, data.token);
         return;
       }
 
@@ -1622,22 +1497,6 @@ export default function LoginPage({ onLoginSuccess, onBackToCheckin }: LoginProp
           : 'Invalid ID/username or password'
       );
     } catch (err: any) {
-      const localMatch = findLocalAccountLogin(cleanIdentifier, cleanPassword, role);
-      if (localMatch) {
-        if (role === 'student') {
-          const inPending = isStudentInPendingFaceVerification(localMatch);
-          const needsEnroll = isStudentNeedsFaceEnrollment(localMatch);
-          if (inPending || needsEnroll) {
-            clearStudentFaceVerification(localMatch);
-            setPendingFaceMode(inPending ? 'PENDING_VERIFY' : 'ENROLL');
-            setPendingStudentData({ user: localMatch });
-            setNeedsVerification(true);
-            return;
-          }
-        }
-        completeUserLogin(localMatch);
-        return;
-      }
       if (err?.name === 'AbortError') {
         setErrorMessage('Sign-in timed out. Server is taking too long to respond.');
       } else {
