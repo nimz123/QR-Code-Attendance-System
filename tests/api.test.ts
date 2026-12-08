@@ -521,7 +521,7 @@ test('nothing is shown without sign-in, and no list holds private data', async (
   ];
   for (const state of states) {
     assert.equal(state.status, 200);
-    assert.doesNotMatch(JSON.stringify(state.data), /passwordHash|faceTemplate/);
+    assert.doesNotMatch(JSON.stringify(state.data), /passwordHash|faceTemplate|tempPasswordEncrypted/);
   }
 });
 
@@ -557,6 +557,45 @@ test('the admin can create and assign students, subjects and teachers', async ()
   assert.equal((await remove()).status, 409);
   await move(null);
   assert.equal((await remove()).status, 200);
+});
+
+test('the admin sees a temporary password until the student changes it', async () => {
+  const token = await login('admin', 'admin-secret', 'admin');
+  const { data } = await api('POST', '/api/admin/students', { name: 'Temp Password' }, token);
+  const code = data.student.studentCode;
+  const first = data.credentials.temporaryPassword;
+  const shown = async () =>
+    (await api('GET', '/api/state/admin', undefined, token)).data.students.find((s: any) => s.id === code)
+      .temporaryPassword;
+  const renew = (as: string) =>
+    api('POST', `/api/admin/students/${code}/temporary-password`, undefined, as);
+  assert.equal(await shown(), first);
+
+  assert.equal((await renew(await login('teacher', PASSWORD, 'teacher'))).status, 403);
+  const second = (await renew(token)).data.temporaryPassword;
+  assert.notEqual(second, first);
+  assert.equal(await shown(), second);
+
+  const student = await login(code, second, 'student');
+  assert.equal((await api('GET', '/api/auth/me', undefined, student)).data.user.temporaryPassword, undefined);
+  const change = { currentPassword: second, newPassword: 'my-own-password' };
+  assert.equal((await api('POST', '/api/auth/change-password', change, student)).status, 200);
+  assert.equal(await shown(), undefined);
+  assert.equal((await renew(token)).status, 409);
+  assert.equal((await prisma.student.findUnique({ where: { studentCode: code } }))!.tempPasswordEncrypted, null);
+});
+
+test('subjects can be created without a teacher and assigned together', async () => {
+  const token = await login('admin', 'admin-secret', 'admin');
+  const subjects = ['Bulk One', 'Bulk Two'];
+  const teacherIds = async () =>
+    (await api('GET', '/api/state/admin', undefined, token)).data.subjects
+      .filter((s: any) => subjects.includes(s.name))
+      .map((s: any) => s.teacherIds);
+  await api('POST', '/api/admin/subjects/bulk', { teacherId: '', subjects }, token);
+  assert.deepEqual(await teacherIds(), [[], []]);
+  await api('POST', '/api/admin/subjects/bulk', { teacherId: 'other', subjects }, token);
+  assert.deepEqual(await teacherIds(), [['other'], ['other']]);
 });
 
 test('teachers add their subject to a new or an existing section', async () => {
@@ -630,7 +669,8 @@ test('the update to classes keeps the old data', async () => {
               ('newer', 'earth', '2026-12-01', ${hours}, '2026-11-02', 'Exam');
      INSERT INTO "AttendanceRecord" ("id", "studentId", "sectionId", "type", "status", "date", "time")
        VALUES ('r', 's', 'earth', 'In', 'Present', '2026-12-01', '08:00');`,
-    migration('3_classes_and_tablets')
+    migration('3_classes_and_tablets'),
+    migration('4_temporary_password')
   ].join('\n');
   execSync(`npx prisma db execute --stdin --url "${oldUrl.href}"`, { input: sql, stdio: 'pipe' });
 

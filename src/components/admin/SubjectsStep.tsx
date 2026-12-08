@@ -8,8 +8,8 @@ export default function SubjectsStep({ state }: { state: AdminDashboardState }) 
     subjects,
     setSubjectMode,
     subjectMode,
-    setQuickPickSubjectName,
-    quickPickSubjectName,
+    pickedSubjects,
+    togglePickedSubject,
     subjectDrafts,
     handleUpdateSubjectRow,
     handleRemoveSubjectRow,
@@ -59,38 +59,48 @@ export default function SubjectsStep({ state }: { state: AdminDashboardState }) 
                       : 'bg-slate-800 text-slate-300 hover:text-white'
                   }`}
                 >
-                  Pick Created Subject
+                  Pick Created Subjects
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    setSubjectMode('new');
-                    setQuickPickSubjectName('');
-                  }}
+                  onClick={() => setSubjectMode('new')}
                   className={`px-2.5 py-1 rounded-lg text-[10px] font-bold cursor-pointer transition ${
                     subjectMode === 'new'
                       ? 'bg-indigo-600 text-white'
                       : 'bg-slate-800 text-slate-300 hover:text-white'
                   }`}
                 >
-                  Create New Subject
+                  Create New Subjects
                 </button>
               </div>
             </div>
 
             {subjectMode === 'existing' && (
-              <select
-                value={quickPickSubjectName}
-                onChange={(e) => setQuickPickSubjectName(e.target.value)}
-                className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-emerald-500/40 text-emerald-200 font-bold cursor-pointer"
-              >
-                <option value="">-- Select a Subject You Created --</option>
-                {subjects.map((sub) => (
-                  <option key={sub.id} value={sub.name}>
-                    {sub.name}
-                  </option>
-                ))}
-              </select>
+              <div className="max-h-48 overflow-y-auto rounded-xl bg-[#0b101d] border border-emerald-500/40 p-1.5">
+                {subjects.map((sub) => {
+                  const taught = sub.teacherIds.includes(newSubjectTeacherId);
+                  return (
+                    <label
+                      key={sub.id}
+                      className={`flex items-center gap-2.5 px-2 py-1.5 rounded-lg font-bold text-emerald-200 ${
+                        taught ? 'opacity-50' : 'cursor-pointer hover:bg-slate-800'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={taught || pickedSubjects.includes(sub.name)}
+                        disabled={taught}
+                        onChange={() => togglePickedSubject(sub.name)}
+                        className="accent-emerald-500"
+                      />
+                      <span>
+                        {sub.name}
+                        {taught && ' (already assigned)'}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
             )}
           </div>
         )}
@@ -122,7 +132,7 @@ export default function SubjectsStep({ state }: { state: AdminDashboardState }) 
         )}
 
         <div className="space-y-2">
-          <label className="text-slate-300 font-bold block">Search &amp; Select a Teacher</label>
+          <label className="text-slate-300 font-bold block">{subjectMode === 'new' ? 'Teacher (optional)' : 'Search & Select a Teacher'}</label>
           <div className="relative">
             <Search size={14} className="absolute left-3.5 top-3 text-slate-400" />
             <input
@@ -139,7 +149,9 @@ export default function SubjectsStep({ state }: { state: AdminDashboardState }) 
             onChange={(e) => setNewSubjectTeacherId(e.target.value)}
             className="w-full px-3.5 py-2.5 rounded-xl bg-[#131b2e] border border-slate-700 text-indigo-300 font-bold cursor-pointer"
           >
-            <option value="">-- Select a Teacher --</option>
+            <option value="">
+              {subjectMode === 'new' ? '-- No teacher yet --' : '-- Select a Teacher --'}
+            </option>
             {filteredSubjectTeachers.map((t) => (
               <option key={t.id} value={t.id}>
                 {t.name || t.username || 'Teacher'}
@@ -153,7 +165,7 @@ export default function SubjectsStep({ state }: { state: AdminDashboardState }) 
           disabled={loading}
           className="w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold transition cursor-pointer"
         >
-          {loading ? 'Saving...' : 'Save Subjects'}
+          {loading ? 'Saving...' : subjectMode === 'new' ? 'Save Subjects' : 'Assign to Teacher'}
         </button>
       </form>
 

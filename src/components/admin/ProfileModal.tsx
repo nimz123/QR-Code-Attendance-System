@@ -12,6 +12,8 @@ export default function ProfileModal({ state }: { state: AdminDashboardState }) 
     error,
     inspectedStudentRequest,
     handleIssueRecoveryCode,
+    handleNewTemporaryPassword,
+    loading,
     classDays,
     classes,
     subjects,
@@ -69,8 +71,26 @@ export default function ProfileModal({ state }: { state: AdminDashboardState }) 
                       Username: {inspectedProfile.data.username || inspectedProfile.data.name}
                     </p>
                     <p className="text-slate-400 font-mono">
-                      ID: {inspectedProfile.data.id} • Password: {inspectedProfile.data.passwordStatus}
+                      ID: {inspectedProfile.data.id}
                     </p>
+                    {inspectedProfile.data.passwordStatus === 'Temporary' ? (
+                      <p className="text-slate-400 font-mono">
+                        Temporary password:{' '}
+                        <strong className="text-emerald-300 select-all">
+                          {inspectedProfile.data.temporaryPassword || 'not saved'}
+                        </strong>{' '}
+                        <button
+                          type="button"
+                          disabled={loading}
+                          onClick={() => handleNewTemporaryPassword(inspectedProfile.data)}
+                          className="font-sans font-bold text-indigo-300 hover:underline cursor-pointer disabled:opacity-50"
+                        >
+                          Create new
+                        </button>
+                      </p>
+                    ) : (
+                      <p className="text-slate-400 font-mono">Password: Set by the student</p>
+                    )}
                     <p className="text-amber-300 font-bold mt-0.5">
                       Status:{' '}
                       {inspectedProfile.data.isVerified

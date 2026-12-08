@@ -56,6 +56,7 @@ export interface StudentEntry {
   username?: string;
   email?: string;
   passwordStatus?: 'Temporary' | 'Changed';
+  temporaryPassword?: string;
   photoUrl?: string;
   isVerified?: boolean;
   sectionId: string | null;

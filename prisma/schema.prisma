@@ -142,17 +142,19 @@ model Tablet {
 }
 
 model Student {
-  id                 String    @id @default(uuid())
-  studentCode        String?   @unique @db.VarChar(6)
-  name               String
-  username           String?   @unique
-  email              String?
-  photoUrl           String?
-  passwordHash       String
-  mustChangePassword Boolean   @default(true)
-  passwordChangedAt  DateTime?
-  isVerified         Boolean   @default(true)
-  isActive           Boolean   @default(true)
+  id                    String    @id @default(uuid())
+  studentCode           String?   @unique @db.VarChar(6)
+  name                  String
+  username              String?   @unique
+  email                 String?
+  photoUrl              String?
+  passwordHash          String
+  mustChangePassword    Boolean   @default(true)
+  // Shown to the admin until the student sets their own password, then cleared
+  tempPasswordEncrypted String?
+  passwordChangedAt     DateTime?
+  isVerified            Boolean   @default(true)
+  isActive              Boolean   @default(true)
 
   faceVerificationStatus FaceVerificationStatus @default(DISABLED)
   faceTemplateEncrypted  String?
