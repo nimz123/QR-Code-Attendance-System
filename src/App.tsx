@@ -119,6 +119,7 @@ function DarkModeToggle() {
 
 export default function App() {
   const [sections, setSections] = useState<Section[]>([]);
+  const [students, setStudents] = useState<any[]>([]);
   const [, setTeacherSections] = useState<Section[]>([]);
   const [, setTeacherRecords] = useState<AttendanceRecord[]>([]);
 
@@ -160,8 +161,10 @@ export default function App() {
 
       if (ok && data?.success) {
         setSections(Array.isArray(data.sections) ? data.sections : []);
+        setStudents(Array.isArray(data.students) ? data.students : []);
       } else {
         setSections([]);
+        setStudents([]);
       }
     } catch (error) {
       console.error('Failed to load public state:', error);
@@ -594,6 +597,7 @@ export default function App() {
             >
               <StudentPortal
                 sections={sections}
+                students={students}
                 preselectedSectionId={preselectedSectionId}
                 onSubmitAttendance={async (
                   studentId,

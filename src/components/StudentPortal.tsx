@@ -29,6 +29,7 @@ import {
 
 interface StudentPortalProps {
   sections: Section[];
+  students?: any[];
   preselectedSectionId?: string | null;
   teachers?: any[];
   onSubmitAttendance?: (
@@ -661,6 +662,7 @@ function syncStudentPhotoToAdminAndTeacher(student: any, photoUrl: string) {
 
 export default function StudentPortal({
   sections = [],
+  students = [],
   preselectedSectionId,
   teachers: propTeachers,
   onSubmitAttendance
@@ -1314,63 +1316,12 @@ export default function StudentPortal({
             ]);
             arr.forEach((item) => addSubject(item));
           }
-          for (const k of STUDENT_LIST_KEYS) {
-            const arr = extractArrayFromStorage(store.getItem(k), ['students']);
-            for (const item of arr) {
-              const itemTeacher = String(
-                item?.teacherId ||
-                  item?.teacher_id ||
-                  item?.teacherName ||
-                  item?.teacher_name ||
-                  item?.assignedTeacherName ||
-                  ''
-              ).trim();
-              const itemSubject = extractTeacherSubjectLabel(item);
-              const itemSection = String(
-                item?.sectionId ||
-                  item?.section_id ||
-                  item?.sectionAssign ||
-                  item?.sectionName ||
-                  item?.section_name ||
-                  ''
-              ).trim();
-              const hasAssign = Boolean(
-                itemTeacher ||
-                  itemSubject ||
-                  itemSection ||
-                  (Array.isArray(item?.subjects) && item.subjects.length > 0)
-              );
-              addStudent(item, itemSection, itemTeacher, itemSubject, hasAssign);
-            }
-          }
-          for (const k of ASSIGNMENT_STORAGE_KEYS) {
-            const arr = extractArrayFromStorage(store.getItem(k), [
-              'assignments',
-              'students'
-            ]);
-            for (const item of arr) {
-              const itemTeacher = String(
-                item?.teacherId ||
-                  item?.teacher_id ||
-                  item?.teacherName ||
-                  item?.teacher_name ||
-                  item?.assignedTeacherName ||
-                  ''
-              ).trim();
-              const itemSubject = extractTeacherSubjectLabel(item);
-              const itemSection = String(
-                item?.sectionId ||
-                  item?.section_id ||
-                  item?.sectionAssign ||
-                  item?.sectionName ||
-                  item?.section_name ||
-                  ''
-              ).trim();
-              addStudent(item, itemSection, itemTeacher, itemSubject, true);
-            }
-          }
         }
       } catch {}
+    }
+
+    for (const st of students) {
+      addStudent(st, st.sectionId || '', st.teacherId || '', st.subjectName || '', true);
     }
 
     setTeacherSections(combinedSections);
@@ -1380,7 +1331,7 @@ export default function StudentPortal({
     if (extractedTeachers.length > 0) {
       setTeachers((prev) => mergeTeachers(prev, extractedTeachers));
     }
-  }, [sections, mergeTeachers]);
+  }, [sections, students, mergeTeachers]);
 
   const activeTeacher = useMemo(() => {
     if (!selectedTeacherId) return undefined;
