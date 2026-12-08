@@ -44,7 +44,7 @@ export function useAdminDashboard({ onLogout, onLogOut }: AdminDashboardProps) {
   const [subjectTeacherSearch, setSubjectTeacherSearch] = useState('');
   const [newSubjectTeacherId, setNewSubjectTeacherId] = useState('');
   const [subjectMode, setSubjectMode] = useState<'new' | 'existing'>('new');
-  const [quickPickSubjectName, setQuickPickSubjectName] = useState('');
+  const [pickedSubjects, setPickedSubjects] = useState<string[]>([]);
 
   // Step 3: Create Student Verification
   const [newStudentName, setNewStudentName] = useState('');
@@ -239,6 +239,25 @@ export function useAdminDashboard({ onLogout, onLogOut }: AdminDashboardProps) {
     setSuccessMsg(`Deleted student "${label}".`);
   };
 
+  const handleNewTemporaryPassword = async (student: StudentEntry) => {
+    if (
+      !window.confirm(
+        `Create a new temporary password for ${student.name}? The old one will stop working.`
+      )
+    ) {
+      return;
+    }
+    const data = await saveChange(
+      `/api/admin/students/${encodeURIComponent(student.id)}/temporary-password`,
+      'POST'
+    );
+    if (!data) return;
+    setInspectedProfile({
+      kind: 'student',
+      data: { ...student, temporaryPassword: data.temporaryPassword }
+    });
+  };
+
   const handleIssueRecoveryCode = async (req: StudentRecoveryRequest) => {
     const data = await saveChange(
       `/api/admin/password-resets/${encodeURIComponent(req.id)}/approve`,
@@ -263,18 +282,24 @@ export function useAdminDashboard({ onLogout, onLogOut }: AdminDashboardProps) {
     setSubjectDrafts((prev) => (prev.length <= 1 ? [''] : prev.filter((_, idx) => idx !== index)));
   };
 
+  const togglePickedSubject = (name: string) => {
+    setPickedSubjects((prev) =>
+      prev.includes(name) ? prev.filter((n) => n !== name) : [...prev, name]
+    );
+  };
+
   const handleCreateMultipleSubjects = async (e: React.FormEvent) => {
     e.preventDefault();
-    const sourceNames =
-      subjectMode === 'existing' && quickPickSubjectName ? [quickPickSubjectName] : subjectDrafts;
+    const assigning = subjectMode === 'existing';
+    const sourceNames = assigning ? pickedSubjects : subjectDrafts;
     const cleanedNames = sourceNames.map((s) => s.trim()).filter((s) => s.length > 0);
 
     if (cleanedNames.length === 0) {
-      setError('Please enter or select at least one subject name.');
+      setError(assigning ? 'Please select at least one subject.' : 'Please enter at least one subject name.');
       return;
     }
 
-    if (!newSubjectTeacherId) {
+    if (assigning && !newSubjectTeacherId) {
       setError('Please select a teacher first.');
       return;
     }
@@ -287,10 +312,14 @@ export function useAdminDashboard({ onLogout, onLogOut }: AdminDashboardProps) {
 
     const assignedTeacher = teachers.find((t) => t.id === newSubjectTeacherId);
     setSubjectDrafts(['']);
-    setQuickPickSubjectName('');
-    setSubjectMode('new');
+    setPickedSubjects([]);
+    // So the next subjects do not go to the same teacher by accident
+    setNewSubjectTeacherId('');
+    setSubjectTeacherSearch('');
     setSuccessMsg(
-      `Saved subject(s) (${cleanedNames.join(', ')}) for ${assignedTeacher?.name || 'Teacher'}!`
+      `Saved ${cleanedNames.join(', ')} ${
+        assignedTeacher ? `for ${assignedTeacher.name}` : 'without a teacher'
+      }.`
     );
   };
 
@@ -316,9 +345,8 @@ export function useAdminDashboard({ onLogout, onLogOut }: AdminDashboardProps) {
 
     setNewStudentName('');
     setNewStudentEmail('');
-    // The server creates the temporary password and sends it only this once
     setSuccessMsg(
-      `Created "${data.student.name}" | Student ID: ${data.student.studentCode} | Temporary password: ${data.credentials?.temporaryPassword} (write it down now)`
+      `Created "${data.student.name}" | Student ID: ${data.student.studentCode} | Temporary password: ${data.credentials?.temporaryPassword} (also shown in the student's Profile)`
     );
   };
 
@@ -443,8 +471,8 @@ export function useAdminDashboard({ onLogout, onLogOut }: AdminDashboardProps) {
     setNewSubjectTeacherId,
     subjectMode,
     setSubjectMode,
-    quickPickSubjectName,
-    setQuickPickSubjectName,
+    pickedSubjects,
+    togglePickedSubject,
     newStudentName,
     setNewStudentName,
     newStudentEmail,
@@ -484,6 +512,7 @@ export function useAdminDashboard({ onLogout, onLogOut }: AdminDashboardProps) {
     handleDeleteTeacherAccount,
     handleDeleteStudentAccount,
     handleIssueRecoveryCode,
+    handleNewTemporaryPassword,
     handleAddSubjectRow,
     handleUpdateSubjectRow,
     handleRemoveSubjectRow,
