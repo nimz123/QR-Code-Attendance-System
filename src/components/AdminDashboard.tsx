@@ -179,7 +179,7 @@ function resolveStudentPasswordState(
 } {
   const idStr = String(student?.id || (student as any)?.studentId || fallbackId || '').trim();
   const initialDefault = String(
-    student?.defaultPassword || idStr || student?.password || ''
+    student?.defaultPassword || student?.password || ''
   ).trim();
 
   let changedPassFromStorage = '';
@@ -2578,35 +2578,33 @@ export default function AdminDashboard({ token, onLogout, onLogOut }: AdminDashb
       });
       const contentType = res.headers.get('content-type') || '';
       const data = contentType.includes('application/json') ? await res.json() : null;
-      const createdStudent: StudentEntry =
-        data?.success && data?.student
-          ? {
-              ...data.student,
-              id: String(data.student.id || data.student.studentId || generatedSixDigitId),
-              name: data.student.name || fullNameClean,
-              username: data.student.name || data.student.username || fullNameClean,
-              password: generatedSixDigitPassword,
-              defaultPassword: generatedSixDigitPassword,
-              isPasswordUpdated: false,
-              email: data.student.email ?? newStudentEmail.trim(),
-              isVerified: Boolean(data.student.isVerified),
-              verificationStatus: data.student.isVerified ? 'Verified' : 'Pending Verification'
-            }
-          : pendingStudent;
+      if (!data?.success || !data?.student) {
+        setError(data?.error || 'Failed to register student.');
+        return;
+      }
+      // The server issues a random temporary password
+      const temporaryPassword = String(data.credentials?.temporaryPassword || '');
+      const createdStudent: StudentEntry = {
+        ...data.student,
+        id: String(data.student.id || data.student.studentId),
+        name: data.student.name || fullNameClean,
+        username: data.student.name || data.student.username || fullNameClean,
+        password: temporaryPassword,
+        defaultPassword: temporaryPassword,
+        isPasswordUpdated: false,
+        email: data.student.email ?? newStudentEmail.trim(),
+        isVerified: Boolean(data.student.isVerified),
+        verificationStatus: data.student.isVerified ? 'Verified' : 'Pending Verification'
+      };
 
       persistStudentsList([...students, createdStudent]);
       setNewStudentName('');
       setNewStudentEmail('');
       setSuccessMsg(
-        `Created "${createdStudent.name}" | Username: "${createdStudent.username}" | Password Status: default (${createdStudent.password}).`
+        `Created "${createdStudent.name}" | Student ID: ${createdStudent.id} | Temporary password: ${temporaryPassword} (write it down now)`
       );
     } catch {
-      persistStudentsList([...students, pendingStudent]);
-      setNewStudentName('');
-      setNewStudentEmail('');
-      setSuccessMsg(
-        `Created "${pendingStudent.name}" | Username: "${pendingStudent.username}" | Password Status: default (${pendingStudent.password}).`
-      );
+      setError('Could not reach the server. Student was not created.');
     } finally {
       setLoading(false);
     }

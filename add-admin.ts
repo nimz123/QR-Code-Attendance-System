@@ -1,13 +1,8 @@
+import 'dotenv/config';
 import { PrismaClient } from '@prisma/client';
 import bcrypt from 'bcryptjs';
 
-const prisma = new PrismaClient({
-  datasources: {
-    db: {
-      url: "postgresql://attendance_db_qrsystem_user:FDIfou3fFAiLpUhrYrjI90g8vkGmyqaw@dpg-dbas7mss728c739frua0-a.oregon-postgres.render.com/attendance_db_qrsystem?sslmode=require",
-    },
-  },
-});
+const prisma = new PrismaClient();
 
 async function run() {
   const hashedPassword = await bcrypt.hash('changeme123', 10);

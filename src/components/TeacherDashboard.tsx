@@ -2569,57 +2569,6 @@ export default function TeacherDashboard({
       timeOut: syncedTimeOut
     };
 
-    const buildLocalQrFallbackImage = (): string => {
-      if (typeof document === "undefined") return "";
-      const canvas = document.createElement("canvas");
-      canvas.width = 256;
-      canvas.height = 256;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) return "";
-
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(0, 0, 256, 256);
-
-      const encoded = JSON.stringify(reusablePayload);
-      let hash = 2166136261;
-      for (let i = 0; i < encoded.length; i += 1) {
-        hash ^= encoded.charCodeAt(i);
-        hash = Math.imul(hash, 16777619);
-      }
-
-      const grid = 21;
-      const cell = 10;
-      const offset = 23;
-      ctx.fillStyle = "#0f172a";
-
-      const drawFinder = (gx: number, gy: number) => {
-        ctx.fillRect(offset + gx * cell, offset + gy * cell, cell * 7, cell * 7);
-        ctx.fillStyle = "#ffffff";
-        ctx.fillRect(offset + (gx + 1) * cell, offset + (gy + 1) * cell, cell * 5, cell * 5);
-        ctx.fillStyle = "#0f172a";
-        ctx.fillRect(offset + (gx + 2) * cell, offset + (gy + 2) * cell, cell * 3, cell * 3);
-      };
-
-      drawFinder(0, 0);
-      drawFinder(grid - 7, 0);
-      drawFinder(0, grid - 7);
-
-      for (let r = 0; r < grid; r += 1) {
-        for (let c = 0; c < grid; c += 1) {
-          const inTopLeft = r < 8 && c < 8;
-          const inTopRight = r < 8 && c >= grid - 8;
-          const inBottomLeft = r >= grid - 8 && c < 8;
-          if (inTopLeft || inTopRight || inBottomLeft) continue;
-          const bit = ((hash >>> ((r * grid + c) % 24)) ^ (r * 31 + c * 17)) & 1;
-          if (bit === 1) {
-            ctx.fillRect(offset + c * cell, offset + r * cell, cell - 1, cell - 1);
-          }
-        }
-      }
-
-      return canvas.toDataURL("image/png");
-    };
-
     try {
       localStorage.setItem(
         `reusable_qr_section_${String(reusablePayload.sectionId)}`,
@@ -2639,24 +2588,16 @@ export default function TeacherDashboard({
         })
       });
       const data = await res.json();
-      if (res.ok && data?.success) {
-        setGeneratedImageUrl(data.qrImageUrl || buildLocalQrFallbackImage());
+      if (res.ok && data?.success && data.qrImageUrl) {
+        setGeneratedImageUrl(data.qrImageUrl);
         setSuccessMsg(
           `Reusable QR ready for ${chosenSec?.name || "Section"} (${syncedTimeIn} - ${syncedTimeOut})!`
         );
       } else {
-        const fallbackUrl = buildLocalQrFallbackImage();
-        setGeneratedImageUrl(fallbackUrl);
-        setSuccessMsg(
-          `Reusable QR generated locally for ${chosenSec?.name || "Section"} (${syncedTimeIn} - ${syncedTimeOut}) — syncs live with teacher schedule.`
-        );
+        setError(data?.error || "Failed to generate QR code.");
       }
     } catch {
-      const fallbackUrl = buildLocalQrFallbackImage();
-      setGeneratedImageUrl(fallbackUrl);
-      setSuccessMsg(
-        `Reusable QR generated locally for ${chosenSec?.name || "Section"} (${syncedTimeIn} - ${syncedTimeOut}) — offline-safe mode active.`
-      );
+      setError("Could not reach the server. QR code was not generated.");
     } finally {
       setQrLoading(false);
     }
@@ -4639,9 +4580,16 @@ export default function TeacherDashboard({
                   <img
                     src={generatedImageUrl}
                     alt="QR"
-                    className="w-56 h-56 object-contain pointer-events-none"
+                    className="w-56 h-56 object-contain"
                   />
                 </div>
+                <a
+                  href={generatedImageUrl}
+                  download="attendance-qr.png"
+                  className="text-indigo-300 underline font-bold"
+                >
+                  Download QR
+                </a>
               </div>
             )}
           </div>

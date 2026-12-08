@@ -1,3 +1,4 @@
+import jsQR from 'jsqr';
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { Section } from '../types';
 import { useStudentQrAutoFill } from '../hooks/useStudentQrAutoFill';
@@ -28,6 +29,7 @@ import {
 
 interface StudentPortalProps {
   sections: Section[];
+  students?: any[];
   preselectedSectionId?: string | null;
   teachers?: any[];
   onSubmitAttendance?: (
@@ -240,6 +242,19 @@ function resolveStudentPassword(student: any): string {
     } catch {}
   }
   return '';
+}
+
+function decodeQr(source: CanvasImageSource, width: number, height: number): string {
+  if (!width || !height) return '';
+  const scale = Math.min(1, 1000 / Math.max(width, height));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(width * scale);
+  canvas.height = Math.round(height * scale);
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return '';
+  ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+  const image = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  return jsQR(image.data, image.width, image.height)?.data || '';
 }
 
 function captureCompressedFrame(
@@ -647,6 +662,7 @@ function syncStudentPhotoToAdminAndTeacher(student: any, photoUrl: string) {
 
 export default function StudentPortal({
   sections = [],
+  students = [],
   preselectedSectionId,
   teachers: propTeachers,
   onSubmitAttendance
@@ -1300,63 +1316,12 @@ export default function StudentPortal({
             ]);
             arr.forEach((item) => addSubject(item));
           }
-          for (const k of STUDENT_LIST_KEYS) {
-            const arr = extractArrayFromStorage(store.getItem(k), ['students']);
-            for (const item of arr) {
-              const itemTeacher = String(
-                item?.teacherId ||
-                  item?.teacher_id ||
-                  item?.teacherName ||
-                  item?.teacher_name ||
-                  item?.assignedTeacherName ||
-                  ''
-              ).trim();
-              const itemSubject = extractTeacherSubjectLabel(item);
-              const itemSection = String(
-                item?.sectionId ||
-                  item?.section_id ||
-                  item?.sectionAssign ||
-                  item?.sectionName ||
-                  item?.section_name ||
-                  ''
-              ).trim();
-              const hasAssign = Boolean(
-                itemTeacher ||
-                  itemSubject ||
-                  itemSection ||
-                  (Array.isArray(item?.subjects) && item.subjects.length > 0)
-              );
-              addStudent(item, itemSection, itemTeacher, itemSubject, hasAssign);
-            }
-          }
-          for (const k of ASSIGNMENT_STORAGE_KEYS) {
-            const arr = extractArrayFromStorage(store.getItem(k), [
-              'assignments',
-              'students'
-            ]);
-            for (const item of arr) {
-              const itemTeacher = String(
-                item?.teacherId ||
-                  item?.teacher_id ||
-                  item?.teacherName ||
-                  item?.teacher_name ||
-                  item?.assignedTeacherName ||
-                  ''
-              ).trim();
-              const itemSubject = extractTeacherSubjectLabel(item);
-              const itemSection = String(
-                item?.sectionId ||
-                  item?.section_id ||
-                  item?.sectionAssign ||
-                  item?.sectionName ||
-                  item?.section_name ||
-                  ''
-              ).trim();
-              addStudent(item, itemSection, itemTeacher, itemSubject, true);
-            }
-          }
         }
       } catch {}
+    }
+
+    for (const st of students) {
+      addStudent(st, st.sectionId || '', st.teacherId || '', st.subjectName || '', true);
     }
 
     setTeacherSections(combinedSections);
@@ -1366,7 +1331,7 @@ export default function StudentPortal({
     if (extractedTeachers.length > 0) {
       setTeachers((prev) => mergeTeachers(prev, extractedTeachers));
     }
-  }, [sections, mergeTeachers]);
+  }, [sections, students, mergeTeachers]);
 
   const activeTeacher = useMemo(() => {
     if (!selectedTeacherId) return undefined;
@@ -2042,6 +2007,50 @@ export default function StudentPortal({
     stopMediaElementStream(videoRef.current);
   };
 
+  const [scannedQr, setScannedQr] = useState<{
+    token: string;
+    sectionId: string;
+    sectionName: string;
+    type: 'In' | 'Out';
+  } | null>(null);
+
+  const handleQrText = (raw: string) => {
+    let payload: any = null;
+    try {
+      payload = JSON.parse(raw);
+    } catch {}
+    if (payload?.system !== 'KHLARESKWELA_ATTENDANCE_QR' || !payload.token) {
+      setError('This is not a teacher attendance QR code.');
+      return;
+    }
+    const type = payload.mode === 'TIME_OUT' ? 'Out' : 'In';
+    applyTeacherQrFields(payload);
+    setAttendanceType(type);
+    setScannedQr({
+      token: String(payload.token),
+      sectionId: String(payload.sectionId),
+      sectionName: String(payload.sectionName || ''),
+      type
+    });
+    setPunctualityUI(null);
+    setError('');
+  };
+
+  // Read frames from the scanner camera until a QR code is found
+  useEffect(() => {
+    if (!isScanningQR) return;
+    const timer = window.setInterval(() => {
+      const video = qrVideoRef.current;
+      if (!video) return;
+      const raw = decodeQr(video, video.videoWidth, video.videoHeight);
+      if (!raw) return;
+      window.clearInterval(timer);
+      stopQRScannerCamera();
+      handleQrText(raw);
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [isScanningQR]);
+
   const handleUploadQRCodeImage = async (
     e: React.ChangeEvent<HTMLInputElement>
   ) => {
@@ -2049,32 +2058,14 @@ export default function StudentPortal({
     if (!file) return;
 
     setError('');
-    setLoading(true);
-    const formData = new FormData();
-    formData.append('qrImage', file);
-    formData.append('type', attendanceType);
-
     try {
-      const authToken = getAuthToken();
-      const headers: Record<string, string> = {};
-      if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
-
-      const res = await fetch('/api/attendance/upload-qr', {
-        method: 'POST',
-        headers,
-        body: formData
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok && data?.success) {
-        applyTeacherQrFields(data?.qrData || data);
-        setPunctualityUI(null);
-      } else {
-        setError(data?.error || 'Failed to process QR image.');
-      }
+      const bitmap = await createImageBitmap(file);
+      const raw = decodeQr(bitmap, bitmap.width, bitmap.height);
+      if (raw) handleQrText(raw);
+      else setError('No QR code found in that image.');
     } catch {
-      setError('Network error uploading QR.');
+      setError('Failed to process QR image.');
     } finally {
-      setLoading(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
@@ -2214,26 +2205,10 @@ export default function StudentPortal({
     }
 
     const cleanPass = studentPassword.trim();
-    if (attendanceType === 'In') {
-      if (!cleanPass) {
-        setPasswordError('Invalid password!');
-        triggerPasswordShake();
-        return;
-      }
-
-      const validPassword = resolveStudentPassword(selectedStudentObj);
-      const studentId = String(selectedStudentObj?.id || '');
-
-      if (validPassword || studentId) {
-        const matchesKnown =
-          (validPassword && cleanPass === validPassword) ||
-          (studentId && cleanPass === studentId);
-        if (!matchesKnown && selectedStudentId) {
-          setPasswordError('Invalid password!');
-          triggerPasswordShake();
-          return;
-        }
-      }
+    if (!cleanPass) {
+      setPasswordError('Invalid password!');
+      triggerPasswordShake();
+      return;
     }
 
     if (!capturedPhoto) {
@@ -2377,15 +2352,18 @@ export default function StudentPortal({
           time: nowTime12h,
           isLate: isLateTimeIn,
           skipFaceMatch: true,
-          password: attendanceType === 'In' ? cleanPass : '',
+          password: cleanPass,
+          qrToken:
+            scannedQr?.sectionId === finalSectionId && scannedQr.type === attendanceType
+              ? scannedQr.token
+              : undefined,
           qrData: JSON.stringify({
             sectionId: finalSectionId,
             sectionName: finalSectionName,
             subjectId: finalSubjectId,
             subjectName: finalSubjectName,
             teacherId: finalTeacherId,
-            type: attendanceType,
-            token: 'portal_token'
+            type: attendanceType
           }),
           photoUrl: capturedPhoto,
           capturedPhoto
@@ -2405,26 +2383,16 @@ export default function StudentPortal({
         return;
       }
 
-      if (
-        !res.ok &&
-        !data?.success &&
-        rawErr &&
-        !/face does not match/i.test(rawErr)
-      ) {
-        if (
-          attendanceType === 'In' &&
-          rawErr.toLowerCase().includes('password')
-        ) {
-          setPasswordError('Invalid password!');
-          triggerPasswordShake();
-        } else {
-          setError(rawErr);
-        }
-      } else {
+      if (res.ok && data?.success) {
         finalizeSuccess(data?.record?.id);
+      } else if (rawErr.toLowerCase().includes('password')) {
+        setPasswordError('Invalid password!');
+        triggerPasswordShake();
+      } else {
+        setError(rawErr || 'Attendance was not saved. Please try again.');
       }
     } catch {
-      finalizeSuccess();
+      setError('Could not reach the server. Attendance was not saved.');
     } finally {
       setLoading(false);
     }
@@ -2622,6 +2590,12 @@ export default function StudentPortal({
         {detectedStatusNote && timeInSubmitted && (
           <div className="text-[10px] text-indigo-200 bg-indigo-500/10 px-3.5 py-2.5 rounded-2xl border border-indigo-500/30 font-semibold">
             {detectedStatusNote}
+          </div>
+        )}
+
+        {scannedQr && (
+          <div className="text-[10px] text-emerald-200 bg-emerald-500/10 px-3.5 py-2.5 rounded-2xl border border-emerald-500/30 font-semibold">
+            QR accepted: {scannedQr.sectionName} (Time-{scannedQr.type})
           </div>
         )}
 
@@ -3100,10 +3074,10 @@ export default function StudentPortal({
               </div>
             )}
 
-            {attendanceType === 'In' && (
+            {(attendanceType === 'In' || attendanceType === 'Out') && (
               <div className="space-y-1">
                 <label className="text-slate-300 font-semibold block">
-                  Student Password / Student ID
+                  Student Password
                 </label>
                 <div
                   className={`relative flex items-center ${
@@ -3117,7 +3091,7 @@ export default function StudentPortal({
                       setStudentPassword(e.target.value);
                       if (passwordError) setPasswordError('');
                     }}
-                    placeholder="Enter student password or ID"
+                    placeholder="Enter student password"
                     className="w-full px-3 py-2.5 pr-9 rounded-2xl bg-[#131b2e] border border-slate-700 text-white text-[11px] font-bold focus:outline-none focus:border-indigo-500"
                   />
                   <button

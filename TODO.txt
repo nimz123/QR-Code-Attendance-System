@@ -1,0 +1,70 @@
+QR CODE ATTENDANCE SYSTEM - WHAT STILL NEEDS FIXING
+As of December 8, 2026
+
+
+HIGH PRIORITY (wrong or lost attendance data)
+
+[ ] 1. Wrong date for early classes.
+       The server saves the date in UTC. In the Philippines, any check-in
+       before 8:00 AM is saved under the previous day.
+       Where: server.ts, attendance scan and verify-attendance routes.
+
+[ ] 2. Nobody is ever marked Late or Absent.
+       The server saves every record as "Present". "Late" is only worked out
+       in the browser and is not stored.
+       Where: server.ts, attendance routes.
+
+[ ] 3. The Time Out button does not reach the server.
+       It saves in the browser only. (Submitting the form with Time-Out
+       selected does reach the server.)
+       Where: src/components/StudentPortal.tsx, src/App.tsx (/api/records/add).
+
+[ ] 4. Student attendance history does not load from the server.
+       The page asks for /api/student/records, which does not exist.
+       Where: src/components/StudentAttendanceHistory.tsx.
+
+
+FEATURES THE SCREENS OFFER BUT THE SERVER DOES NOT HAVE
+
+[ ] 5. Teacher "Configure Security" (change username/password): /api/teacher/me
+[ ] 6. Teacher password recovery:
+       /api/auth/verify-teacher-account
+       /api/auth/teacher-password-reset-request
+[ ] 7. One-time code check on the login page: /api/auth/verify-otp
+[ ] 8. Calendar notes shown to students: /api/student/calendar-notes
+       Teacher calendar notes are kept in the teacher's browser only.
+
+
+SECURITY
+
+[ ] 9.  The old Render database password is still in git history
+        (add-admin.ts). Delete that database or change the password.
+[ ] 10. A QR code does not prove a student is in class. Check-in works without
+        one, and a photo of the code can be shared.
+        Options: require the QR, make it expire, check location.
+[ ] 11. A student can check in to any section, not only their own.
+[ ] 12. "Must change password" is enforced by the screen only, not the server.
+[ ] 13. The admin screen still keeps some student passwords in the browser.
+        Where: src/components/AdminDashboard.tsx (student_pass_...).
+[ ] 14. Face verification is switched off. The face routes always succeed.
+[ ] 15. The wrong-password lockout is held in memory and resets on restart.
+
+
+DATA AND PERFORMANCE
+
+[ ] 16. Screens keep their own copies of data in the browser, so two devices
+        can show different things. The server should be the only source.
+[x] 17. Photos are now saved to S3-compatible storage when S3_* settings are
+        present. A photo link works for anyone who has it (random file name).
+[ ] 18. Most requests load every teacher, student (with photo), subject,
+        section and schedule. This will get slow as the school adds users.
+
+
+CLEANUP
+
+[ ] 19. Delete the unused old folder prisma/migrations. The migrations in use
+        are in prisma/db-migrations.
+[ ] 20. Delete unused files: attendance_db.json (empty), check-db.ts,
+        check-faces.ts, inspect-face.mjs, add-admin.ts.
+[ ] 21. There are no automated tests.
+[ ] 22. The large screen files (2,000 to 5,000 lines) should be split up.
