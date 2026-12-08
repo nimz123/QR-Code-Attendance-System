@@ -1,10 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import AboutUs from './components/AboutUs';
-import { Section, AttendanceRecord, AuthUser } from './types';
-import TeacherDashboard from './components/TeacherDashboard';
-import StudentPortal from './components/StudentPortal';
+import { AuthUser } from './types';
+import TeacherDashboard from './components/teacher/TeacherDashboard';
 import LoginPage from './components/LoginPage';
-import AdminDashboard from './components/AdminDashboard';
+import AdminDashboard from './components/admin/AdminDashboard';
 import StudentAttendanceHistory from './components/StudentAttendanceHistory';
 import { apiFetch } from './lib/api';
 import {
@@ -12,7 +11,6 @@ import {
   Moon,
   Lock,
   Unlock,
-  User,
   Clock,
   Settings,
   Eye,
@@ -23,7 +21,6 @@ import {
 import { motion, AnimatePresence } from 'motion/react';
 
 type ViewName =
-  | 'checkin'
   | 'login'
   | 'admin'
   | 'teacher'
@@ -32,8 +29,6 @@ type ViewName =
 
 type ExtendedAuthUser = AuthUser & {
   isVerified?: boolean;
-  faceVerified?: boolean;
-  faceVerificationStatus?: string;
 };
 
 function roleView(role: AuthUser['role']): ViewName {
@@ -47,15 +42,6 @@ function normalizeAuthUser(
 ): ExtendedAuthUser {
   const cleanName = String(user.name || user.username || '').trim();
   const cleanUsername = String(user.username || cleanName).trim();
-  const isFaceClear =
-    user.role === 'student'
-      ? Boolean(
-          user.faceVerified ||
-            user.isVerified ||
-            String(user.faceVerificationStatus || '').toUpperCase() ===
-              'VERIFIED'
-        )
-      : Boolean(user.faceVerified);
 
   return {
     ...user,
@@ -63,13 +49,12 @@ function normalizeAuthUser(
     name: cleanName,
     username: cleanUsername,
     role: user.role,
-    ...(user.role === 'student'
-      ? {
-          faceVerified: isFaceClear,
-          isVerified: isFaceClear ? true : Boolean(user.isVerified),
-        }
-      : {}),
   };
+}
+
+// Only what is needed to show the right screen on reload; everything else comes from the server
+function saveSession({ id, name, username, role }: ExtendedAuthUser) {
+  localStorage.setItem('authUser', JSON.stringify({ id, name, username, role }));
 }
 
 function DarkModeToggle() {
@@ -118,10 +103,6 @@ function DarkModeToggle() {
 }
 
 export default function App() {
-  const [sections, setSections] = useState<Section[]>([]);
-  const [, setTeacherSections] = useState<Section[]>([]);
-  const [, setTeacherRecords] = useState<AttendanceRecord[]>([]);
-
   const [authUser, setAuthUser] = useState<ExtendedAuthUser | null>(() => {
     try {
       const savedUser = localStorage.getItem('authUser');
@@ -140,58 +121,34 @@ export default function App() {
         return roleView(user.role);
       }
     } catch (e) {}
-    return 'checkin';
+    return 'login';
   });
-
-  const [preselectedSectionId, setPreselectedSectionId] =
-    useState<string | null>(null);
 
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [newTeacherUsername, setNewTeacherUsername] = useState('');
+  const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [isSavingSecurity, setIsSavingSecurity] = useState(false);
 
   const [currentTime, setCurrentTime] = useState(new Date());
 
-  const fetchPublicState = async () => {
-    try {
-      const { ok, data } = await apiFetch('/api/state/public');
-
-      if (ok && data?.success) {
-        setSections(Array.isArray(data.sections) ? data.sections : []);
-      } else {
-        setSections([]);
-      }
-    } catch (error) {
-      console.error('Failed to load public state:', error);
-    }
+  const clearSession = () => {
+    localStorage.removeItem('authUser');
+    localStorage.removeItem('token');
+    setAuthUser(null);
+    setIsSettingsOpen(false);
+    setCurrentPassword('');
+    setNewPassword('');
+    setNewTeacherUsername('');
+    setShowPassword(false);
+    setCurrentView('login');
   };
 
-  const fetchTeacherState = async () => {
-    try {
-      const { ok, data } = await apiFetch('/api/state/teacher');
-
-      if (ok && data?.success) {
-        setTeacherSections(Array.isArray(data.sections) ? data.sections : []);
-        setTeacherRecords(Array.isArray(data.records) ? data.records : []);
-
-        if (data.teacher) {
-          setAuthUser((prev) => {
-            if (!prev || prev.role !== 'teacher') return prev;
-
-            return normalizeAuthUser({
-              ...prev,
-              ...data.teacher,
-              role: 'teacher',
-            });
-          });
-        }
-      }
-    } catch (error) {
-      console.error('Failed to load teacher state:', error);
-    }
-  };
+  useEffect(() => {
+    window.addEventListener('session-expired', clearSession);
+    return () => window.removeEventListener('session-expired', clearSession);
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -199,17 +156,25 @@ export default function App() {
     const initializeAuth = async () => {
       try {
         const token = localStorage.getItem('token');
-        if (!token) return;
+        if (!token) {
+          if (authUser) clearSession();
+          return;
+        }
 
-        const { ok, data } = await apiFetch('/api/auth/me');
+        const { ok, status, data } = await apiFetch('/api/auth/me');
+        if (!active) return;
+        if (status === 404) {
+          clearSession(); // the account was deleted
+          return;
+        }
 
-        if (!active || !ok || !data?.success || !data?.user) {
+        if (!ok || !data?.success || !data?.user) {
           return;
         }
 
         const normalized = normalizeAuthUser(data.user);
         setAuthUser(normalized);
-        localStorage.setItem('authUser', JSON.stringify(normalized));
+        saveSession(normalized);
         setCurrentView(roleView(normalized.role));
       } catch (error) {
         console.error('Failed to restore session:', error);
@@ -218,31 +183,10 @@ export default function App() {
 
     initializeAuth();
 
-    const params = new URLSearchParams(window.location.search);
-    const sectionParam = params.get('sectionId');
-
-    if (sectionParam) {
-      setPreselectedSectionId(sectionParam);
-    }
-
     return () => {
       active = false;
     };
   }, []);
-
-  useEffect(() => {
-    fetchPublicState();
-    const interval = window.setInterval(fetchPublicState, 5000);
-    return () => window.clearInterval(interval);
-  }, []);
-
-  useEffect(() => {
-    if (authUser?.role !== 'teacher') return;
-
-    fetchTeacherState();
-    const interval = window.setInterval(fetchTeacherState, 5000);
-    return () => window.clearInterval(interval);
-  }, [authUser?.role]);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -252,16 +196,12 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, []);
 
-  // Persist verified student face status so session and portal stay synchronized
   const handleLoginSuccess = (
     user: Partial<ExtendedAuthUser> & { role: AuthUser['role']; name: string }
   ) => {
     const normalized = normalizeAuthUser(user);
     setAuthUser(normalized);
-    try {
-      localStorage.setItem('authUser', JSON.stringify(normalized));
-    } catch {}
-    fetchPublicState();
+    saveSession(normalized);
     setCurrentView(roleView(normalized.role));
   };
 
@@ -271,89 +211,15 @@ export default function App() {
     } catch (error) {
       console.error('Logout error:', error);
     } finally {
-      localStorage.removeItem('authUser');
-      localStorage.removeItem('token');
-      localStorage.removeItem('teacher_username');
-
-      setAuthUser(null);
-      setTeacherSections([]);
-      setTeacherRecords([]);
-      setIsSettingsOpen(false);
-      setNewPassword('');
-      setNewTeacherUsername('');
-      setShowPassword(false);
-
-      setCurrentView('login');
+      clearSession();
     }
-  };
-
-  const handleSubmitAttendance = async (
-    studentId: string,
-    studentName: string,
-    sectionId: string,
-    sectionName: string,
-    date: string,
-    time: string,
-    type?: 'In' | 'Out'
-  ): Promise<{
-    status: 'Present' | 'Late' | 'Time Out';
-    startTime: string;
-  }> => {
-    const section = sections.find((s) => s.id === sectionId);
-    const startTime = section?.startTime || '08:00';
-
-    let status: 'Present' | 'Late' | 'Time Out' = 'Present';
-
-    if (type === 'Out') {
-      status = 'Time Out';
-    } else {
-      const [arrHours, arrMins] = time.split(':').map(Number);
-      const [startHours, startMins] = startTime.split(':').map(Number);
-
-      status =
-        arrHours * 60 + arrMins > startHours * 60 + startMins
-          ? 'Late'
-          : 'Present';
-    }
-
-    const newRecord: AttendanceRecord = {
-      id: crypto.randomUUID(),
-      studentId,
-      studentName,
-      sectionId,
-      sectionName,
-      date,
-      time,
-      status,
-      type,
-      timestamp: new Date().toISOString(),
-    };
-
-    try {
-      const { ok, data } = await apiFetch('/api/records/add', {
-        method: 'POST',
-        body: JSON.stringify(newRecord),
-      });
-
-      if (!ok) {
-        console.error(
-          'Attendance was not saved:',
-          data?.error || 'Unknown error'
-        );
-      } else {
-        fetchPublicState();
-      }
-    } catch (error) {
-      console.error('Attendance request failed:', error);
-    }
-
-    return { status, startTime };
   };
 
   const openSecuritySettings = () => {
     if (authUser?.role !== 'teacher') return;
 
     setNewTeacherUsername(authUser.username || '');
+    setCurrentPassword('');
     setNewPassword('');
     setShowPassword(false);
     setIsSettingsOpen(true);
@@ -372,8 +238,8 @@ export default function App() {
       return;
     }
 
-    if (passwordToSave && passwordToSave.length < 4) {
-      alert('Password must be at least 4 characters.');
+    if (passwordToSave && passwordToSave.length < 6) {
+      alert('New password must be at least 6 characters.');
       return;
     }
 
@@ -384,7 +250,8 @@ export default function App() {
         method: 'PUT',
         body: JSON.stringify({
           username: trimmedUsername,
-          ...(passwordToSave ? { password: passwordToSave } : {}),
+          currentPassword,
+          newPassword: passwordToSave,
         }),
       });
 
@@ -404,9 +271,8 @@ export default function App() {
         });
       });
 
-      localStorage.setItem('teacher_username', savedUsername);
-
       setIsSettingsOpen(false);
+      setCurrentPassword('');
       setNewPassword('');
       setShowPassword(false);
 
@@ -424,7 +290,6 @@ export default function App() {
   const isTeacher = authUser?.role === 'teacher';
   const isStudent = authUser?.role === 'student';
   const isPublicView =
-    currentView === 'checkin' ||
     currentView === 'login' ||
     currentView === 'about';
 
@@ -535,20 +400,6 @@ export default function App() {
 
             <div className="flex items-center gap-1 bg-gray-100/90 dark:bg-gray-800/90 p-1 rounded-xl border border-gray-200 dark:border-gray-700">
               <button
-                id="switch-to-checkin-btn"
-                type="button"
-                onClick={() => setCurrentView('checkin')}
-                className={`flex items-center gap-1 px-3 py-2 rounded-lg text-xs font-bold transition-all duration-150 cursor-pointer ${
-                  currentView === 'checkin'
-                    ? 'bg-white dark:bg-gray-700 text-indigo-700 dark:text-indigo-300 shadow-xs'
-                    : 'text-gray-500 dark:text-gray-400 hover:text-gray-800 dark:hover:text-gray-200'
-                }`}
-              >
-                <User size={14} />
-                <span>Check-In</span>
-              </button>
-
-              <button
                 id="switch-to-dashboard-btn"
                 type="button"
                 onClick={() =>
@@ -557,7 +408,7 @@ export default function App() {
                   )
                 }
                 className={`flex items-center gap-1 px-3 py-2 rounded-lg text-xs font-bold transition-all duration-150 cursor-pointer ${
-                  currentView !== 'checkin' && currentView !== 'about'
+                  currentView !== 'about'
                     ? 'bg-indigo-600 text-white shadow-xs'
                     : 'text-gray-500 dark:text-gray-400 hover:text-indigo-600 dark:hover:text-indigo-400'
                 }`}
@@ -583,42 +434,6 @@ export default function App() {
         className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 lg:p-8 flex flex-col justify-center items-center"
       >
         <AnimatePresence mode="wait">
-          {currentView === 'checkin' && (
-            <motion.div
-              key="checkin-view"
-              initial={{ opacity: 0, y: 15 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -15 }}
-              transition={{ duration: 0.2 }}
-              className="w-full max-w-xl my-auto"
-            >
-              <StudentPortal
-                sections={sections}
-                preselectedSectionId={preselectedSectionId}
-                onSubmitAttendance={async (
-                  studentId,
-                  studentName,
-                  sectionId,
-                  type
-                ) => {
-                  const now = new Date();
-                  const dateStr = now.toISOString().split('T')[0];
-                  const timeStr = now.toTimeString().slice(0, 5);
-                  const sec = sections.find((s) => s.id === sectionId);
-                  return handleSubmitAttendance(
-                    studentId,
-                    studentName,
-                    sectionId,
-                    sec?.name || '',
-                    dateStr,
-                    timeStr,
-                    type
-                  );
-                }}
-              />
-            </motion.div>
-          )}
-
           {currentView === 'about' && (
             <motion.div
               key="about-view"
@@ -628,7 +443,9 @@ export default function App() {
               transition={{ duration: 0.2 }}
               className="w-full"
             >
-              <AboutUs onBackToHome={() => setCurrentView('checkin')} />
+              <AboutUs
+                onBackToHome={() => setCurrentView(authUser ? roleView(authUser.role) : 'login')}
+              />
             </motion.div>
           )}
 
@@ -641,10 +458,7 @@ export default function App() {
               transition={{ duration: 0.2 }}
               className="w-full max-w-xl my-auto"
             >
-              <LoginPage
-                onLoginSuccess={(user) => handleLoginSuccess(user)}
-                onBackToCheckin={() => setCurrentView('checkin')}
-              />
+              <LoginPage onLoginSuccess={(user) => handleLoginSuccess(user)} />
             </motion.div>
           )}
 
@@ -700,7 +514,6 @@ export default function App() {
               </div>
 
               <TeacherDashboard
-                token={localStorage.getItem('token') || undefined}
                 onLogOut={handleLogOut}
               />
             </motion.div>
@@ -768,6 +581,26 @@ export default function App() {
 
                 <div className="space-y-2">
                   <label
+                    htmlFor="settings-current-password"
+                    className="text-xs font-bold text-gray-500 uppercase tracking-wider block"
+                  >
+                    CURRENT PASSWORD
+                  </label>
+
+                  <input
+                    id="settings-current-password"
+                    type="password"
+                    autoComplete="current-password"
+                    required
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                    disabled={isSavingSecurity}
+                    className="w-full bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-2xl px-4 py-3 text-sm font-bold text-gray-900 dark:text-white focus:outline-none focus:border-indigo-600 transition font-mono disabled:opacity-60"
+                  />
+                </div>
+
+                <div className="space-y-2">
+                  <label
                     htmlFor="settings-new-password"
                     className="text-xs font-bold text-gray-500 uppercase tracking-wider block"
                   >
@@ -779,7 +612,7 @@ export default function App() {
                       id="settings-new-password"
                       type={showPassword ? 'text' : 'password'}
                       autoComplete="new-password"
-                      minLength={4}
+                      minLength={6}
                       maxLength={128}
                       placeholder="Leave blank to keep current password"
                       value={newPassword}
@@ -805,7 +638,7 @@ export default function App() {
                   </div>
 
                   <p className="text-[11px] text-gray-400">
-                    Use at least 4 characters. Leave blank if you do not want to change your password.
+                    Use at least 6 characters. Leave blank if you do not want to change your password.
                   </p>
                 </div>
 

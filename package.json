@@ -8,18 +8,25 @@
   "scripts": {
     "dev": "concurrently \"tsx server.ts\" \"vite\"",
     "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs",
-    "render-build": "npm install && npx prisma generate && npx prisma migrate deploy && npm run build",
     "start": "node dist/server.cjs",
     "clean": "node -e \"const fs = require('fs'); for (const p of ['dist', 'server.js']) fs.rmSync(p, { recursive: true, force: true });\"",
     "lint": "tsc --noEmit",
-    "prisma:seed": "tsx prisma/seed.ts"
+    "local": "docker compose stop app && npm run services:up && npx prisma generate && npm run db:migrate && npm run dev",
+    "docker:up": "docker compose up -d --build",
+    "docker:down": "docker compose down",
+    "docker:logs": "docker compose logs -f app",
+    "services:up": "docker compose up -d --wait db storage",
+    "db:migrate": "prisma migrate deploy",
+    "db:migrate:new": "prisma migrate dev",
+    "db:seed": "tsx prisma/seed.ts",
+    "test": "tsx --test tests/api.test.ts"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1186.0",
     "@mediapipe/tasks-vision": "^1.2.3",
     "@prisma/client": "^6.19.3",
     "@tailwindcss/vite": "^4.3.5",
     "@vitejs/plugin-react": "^5.0.4",
-    "@vladmandic/face-api": "^1.7.15",
     "bcryptjs": "^3.0.3",
     "cookie-parser": "^1.4.7",
     "cors": "^2.8.6",
@@ -51,11 +58,9 @@
     "autoprefixer": "^10.4.21",
     "concurrently": "^10.0.7",
     "esbuild": "^0.25.0",
+    "jsqr": "^1.4.0",
     "tailwindcss": "^4.1.14",
     "tsx": "^4.21.0",
     "typescript": "~5.8.2"
-  },
-  "prisma": {
-    "seed": "tsx prisma/seed.ts"
   }
 }
