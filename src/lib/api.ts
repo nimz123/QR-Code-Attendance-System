@@ -1,6 +1,6 @@
 /**
  * Helper function for handling API requests with automatic JWT token attachment
- * and relative path resolution through the Render server.
+ * and relative path resolution.
  */
 export async function apiFetch(endpoint: string, options: RequestInit = {}) {
   // Retrieve the stored JWT authentication token
@@ -24,6 +24,11 @@ export async function apiFetch(endpoint: string, options: RequestInit = {}) {
 
     // Safely parse JSON response
     const data = await response.json().catch(() => ({}));
+
+    // The sign-in itself is no longer valid (a wrong password has a different message)
+    if (response.status === 401 && token && String(data?.error).startsWith('Unauthorized')) {
+      window.dispatchEvent(new Event('session-expired'));
+    }
     
     return { 
       ok: response.ok, 

@@ -17,7 +17,9 @@
     "docker:logs": "docker compose logs -f app",
     "services:up": "docker compose up -d --wait db storage",
     "db:migrate": "prisma migrate deploy",
-    "db:migrate:new": "prisma migrate dev"
+    "db:migrate:new": "prisma migrate dev",
+    "db:seed": "tsx prisma/seed.ts",
+    "test": "tsx --test tests/api.test.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1186.0",
@@ -25,14 +27,12 @@
     "@prisma/client": "^6.19.3",
     "@tailwindcss/vite": "^4.3.5",
     "@vitejs/plugin-react": "^5.0.4",
-    "@vladmandic/face-api": "^1.7.15",
     "bcryptjs": "^3.0.3",
     "cookie-parser": "^1.4.7",
     "cors": "^2.8.6",
     "dotenv": "^17.4.2",
     "express": "^4.21.2",
     "jsonwebtoken": "^9.0.3",
-    "jsqr": "^1.4.0",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
     "onnxruntime-node": "^1.31.1",
@@ -58,6 +58,7 @@
     "autoprefixer": "^10.4.21",
     "concurrently": "^10.0.7",
     "esbuild": "^0.25.0",
+    "jsqr": "^1.4.0",
     "tailwindcss": "^4.1.14",
     "tsx": "^4.21.0",
     "typescript": "~5.8.2"

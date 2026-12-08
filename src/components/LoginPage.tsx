@@ -15,16 +15,7 @@ import {
   Send,
   Sun
 } from 'lucide-react';
-import {
-  readStudentPhotoGlobal,
-  STUDENT_LIST_KEYS,
-  TEACHER_LIST_KEYS
-} from './photoSync';
-import {
-  upsertStudentRecoveryRequest,
-  verifyStudentRecoveryOtp,
-  consumeStudentRecoveryOtp
-} from './StudentRecoveryBadge';
+import { studentPhoto, teacherPhoto } from './photoSync';
 
 export interface AuthUser {
   id: string;
@@ -33,12 +24,9 @@ export interface AuthUser {
   username?: string;
   email?: string;
   role: 'teacher' | 'student' | 'admin';
-  password?: string;
   photoUrl?: string;
   avatar?: string;
   isVerified?: boolean;
-  faceVerified?: boolean;
-  faceVerificationStatus?: string;
   mustChangePassword?: boolean;
   passwordUpdated?: boolean;
   hasUpdatedPassword?: boolean;
@@ -51,66 +39,17 @@ export interface AuthUser {
 
 interface LoginProps {
   onLoginSuccess: (user: AuthUser) => void;
-  onBackToCheckin: () => void;
 }
 
-const TEACHER_RESET_STORAGE_KEY = 'teacher_password_reset_requests';
-const TEACHER_COOLDOWN_STORAGE_KEY = 'teacher_reset_cooldowns';
-const STUDENT_FACE_VERIFIED_PREFIX = 'student_face_verified_';
-const TEACHER_RESET_COOLDOWN_MS = 10 * 60 * 1000;
 const API_TIMEOUT_MS = 6500;
 const LOW_LIGHT_LUMA_THRESHOLD = 55;
 
 const MSG_ACCOUNT_FOUND = 'Account Found. Please proceed with account verification.';
 const MSG_ACCOUNT_NOT_FOUND = 'Account Not Found. Please check your information and try again.';
 const MSG_ID_NOT_EXIST = 'Account not found. ID does not exist.';
+const MSG_NO_CONNECTION = 'Could not reach the server. Nothing was saved. Please try again.';
 const MSG_BRIGHTER_AREA_CAUTION =
   'Caution: The area is too dark or unclear. Please move to a brighter area.';
-
-const TEACHER_LOGIN_LIST_KEYS = Array.from(
-  new Set([
-    ...TEACHER_LIST_KEYS,
-    'registered_teachers',
-    'teachers',
-    'admin_teachers',
-    'teachers_list',
-    'teacher_accounts',
-    'teacher_credentials',
-    'users',
-    'registered_users',
-    'accounts'
-  ])
-);
-
-const STUDENT_LOGIN_LIST_KEYS = Array.from(
-  new Set([
-    ...STUDENT_LIST_KEYS,
-    'admin_enrolled_students',
-    'enrolled_students',
-    'registered_students',
-    'students_list',
-    'students',
-    'verified_students',
-    'student_verifications',
-    'student_accounts',
-    'admin_assigned_teacher_students',
-    'users',
-    'registered_users',
-    'accounts'
-  ])
-);
-
-function normalizeText(val: unknown): string {
-  return String(val || '')
-    .replace(/^Teacher\s+/i, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .toLowerCase();
-}
-
-function normalizeEmail(val: unknown): string {
-  return String(val || '').trim().toLowerCase();
-}
 
 function measureFrameBrightness(source: HTMLVideoElement | HTMLCanvasElement | null): number {
   if (!source) return 128;
@@ -138,432 +77,12 @@ function measureFrameBrightness(source: HTMLVideoElement | HTMLCanvasElement | n
   }
 }
 
-function safeStorageSet(key: string, value: string): void {
-  if (typeof window === 'undefined') return;
-  try {
-    localStorage.setItem(key, value);
-  } catch {
-    try {
-      const parsed = JSON.parse(value);
-      if (parsed && typeof parsed === 'object') {
-        const lightweight = { ...parsed };
-        if (typeof lightweight.photoUrl === 'string' && lightweight.photoUrl.startsWith('data:')) {
-          lightweight.photoUrl = '';
-        }
-        if (typeof lightweight.avatar === 'string' && lightweight.avatar.startsWith('data:')) {
-          lightweight.avatar = '';
-        }
-        if (typeof lightweight.photo === 'string' && lightweight.photo.startsWith('data:')) {
-          lightweight.photo = '';
-        }
-        localStorage.setItem(key, JSON.stringify(lightweight));
-      }
-    } catch {
-      // Ignore storage quota errors
-    }
-  }
+// Students take one photo at their first sign-in; the server remembers that it was done
+function needsFirstPhoto(student: any): boolean {
+  return student?.role === 'student' && !student.isVerified;
 }
 
-function getStudentFaceStorageKey(student: any): string {
-  const idKey = String(student?.studentCode || student?.id || student?.studentId || '')
-    .trim()
-    .toLowerCase();
-  const nameKey = normalizeText(student?.name || student?.studentName || student?.username);
-  return idKey || nameKey;
-}
-
-function saveStudentFaceVerification(student: any, faceScanDataUrl: string): void {
-  if (typeof window === 'undefined' || !faceScanDataUrl) return;
-  const key = getStudentFaceStorageKey(student);
-  if (!key) return;
-
-  safeStorageSet(
-    `${STUDENT_FACE_VERIFIED_PREFIX}${key}`,
-    JSON.stringify({
-      studentId: String(student?.id || student?.studentId || '').trim(),
-      studentCode: String(student?.studentCode || '').trim(),
-      verifiedAt: new Date().toISOString(),
-      faceReference: faceScanDataUrl
-    })
-  );
-}
-
-function clearStudentFaceVerification(student: any): void {
-  if (typeof window === 'undefined' || !student) return;
-  const key = getStudentFaceStorageKey(student);
-  if (!key) return;
-  try {
-    localStorage.removeItem(`${STUDENT_FACE_VERIFIED_PREFIX}${key}`);
-  } catch {}
-}
-
-function isStudentInPendingFaceVerification(student: any): boolean {
-  if (!student || typeof student !== 'object') return false;
-  const status = String(
-    student?.faceVerificationStatus || student?.faceStatus || student?.verificationStatus || ''
-  )
-    .trim()
-    .toUpperCase();
-
-  if (status === 'PENDING' || status === 'PENDING_FACE_VERIFICATION') {
-    return true;
-  }
-
-  if (student?.pendingFaceVerification === true) {
-    return true;
-  }
-
-  return false;
-}
-
-function isStudentNeedsFaceEnrollment(student: any): boolean {
-  if (!student || typeof student !== 'object') return true;
-  const status = String(
-    student?.faceVerificationStatus || student?.faceStatus || student?.verificationStatus || ''
-  )
-    .trim()
-    .toUpperCase();
-
-  if (status === 'NOT_REGISTERED' || status === 'RESET_REQUIRED' || student?.faceResetRequired === true) {
-    return true;
-  }
-
-  if (status === 'VERIFIED' || student?.isVerified === true || student?.faceVerified === true) {
-    return false;
-  }
-
-  return !hasStudentFaceVerification(student);
-}
-
-function hasStudentFaceVerification(student: any): boolean {
-  if (typeof window === 'undefined' || !student) return false;
-  if (isStudentInPendingFaceVerification(student)) return false;
-
-  const key = getStudentFaceStorageKey(student);
-  if (!key) return Boolean(student?.faceVerified || student?.isVerified);
-
-  try {
-    return Boolean(localStorage.getItem(`${STUDENT_FACE_VERIFIED_PREFIX}${key}`));
-  } catch {
-    return Boolean(student?.faceVerified || student?.isVerified);
-  }
-}
-
-function hasAnyLocalStudentRecords(): boolean {
-  if (typeof window === 'undefined') return false;
-  for (const key of STUDENT_LOGIN_LIST_KEYS) {
-    try {
-      const raw = localStorage.getItem(key);
-      if (!raw) continue;
-      const parsed = JSON.parse(raw);
-      const list = Array.isArray(parsed)
-        ? parsed
-        : Array.isArray(parsed?.students)
-        ? parsed.students
-        : Array.isArray(parsed?.users)
-        ? parsed.users
-        : [];
-      const hasStudent = list.some(
-        (item: any) =>
-          item &&
-          typeof item === 'object' &&
-          (!item.role || String(item.role).toLowerCase() === 'student')
-      );
-      if (hasStudent) return true;
-    } catch {}
-  }
-  return false;
-}
-
-function findLocalStudentByIdOrName(
-  query: string
-): { id: string; studentCode: string; name: string } | null {
-  if (typeof window === 'undefined') return null;
-  const q = normalizeText(query);
-  if (!q) return null;
-
-  for (const key of STUDENT_LOGIN_LIST_KEYS) {
-    try {
-      const raw = localStorage.getItem(key);
-      if (!raw) continue;
-      const parsed = JSON.parse(raw);
-      const list = Array.isArray(parsed)
-        ? parsed
-        : Array.isArray(parsed?.students)
-        ? parsed.students
-        : Array.isArray(parsed?.users)
-        ? parsed.users
-        : [];
-
-      for (const item of list) {
-        if (!item || typeof item !== 'object') continue;
-        if (item.role && String(item.role).toLowerCase() !== 'student') continue;
-
-        const codes = [item.studentCode, item.studentId, item.id]
-          .map((v) => normalizeText(v))
-          .filter(Boolean);
-        const names = [item.name, item.fullName, item.studentName, item.username]
-          .map((v) => normalizeText(v))
-          .filter(Boolean);
-
-        if (codes.includes(q) || names.includes(q)) {
-          const resolvedId = String(item.id || item.studentId || '').trim();
-          const resolvedCode = String(
-            item.studentCode || item.studentId || item.id || ''
-          ).trim();
-          const resolvedName = String(
-            item.name || item.fullName || item.studentName || item.username || query
-          ).trim();
-          return {
-            id: resolvedId,
-            studentCode: resolvedCode || query.trim(),
-            name: resolvedName
-          };
-        }
-      }
-    } catch {}
-  }
-
-  return null;
-}
-
-function resolveLocalTeacherOverridePassword(identifier: string): string | null {
-  if (typeof window === 'undefined') return null;
-  const q = normalizeText(identifier);
-  if (!q) return null;
-
-  try {
-    const rawOverrides = localStorage.getItem('teacher_password_overrides');
-    if (rawOverrides) {
-      const parsed = JSON.parse(rawOverrides);
-      if (parsed && typeof parsed === 'object') {
-        for (const [key, val] of Object.entries(parsed)) {
-          if (normalizeText(key) === q && typeof val === 'string' && val.trim()) {
-            return val.trim();
-          }
-        }
-      }
-    }
-  } catch {}
-
-  for (const listKey of TEACHER_LOGIN_LIST_KEYS) {
-    try {
-      const raw = localStorage.getItem(listKey);
-      if (!raw) continue;
-      const parsed = JSON.parse(raw);
-      const list = Array.isArray(parsed)
-        ? parsed
-        : Array.isArray(parsed?.teachers)
-        ? parsed.teachers
-        : Array.isArray(parsed?.users)
-        ? parsed.users
-        : [];
-
-      for (const item of list) {
-        if (!item || typeof item !== 'object') continue;
-        if (
-          (listKey === 'users' || listKey === 'registered_users' || listKey === 'accounts') &&
-          item.role &&
-          String(item.role).toLowerCase() !== 'teacher'
-        ) {
-          continue;
-        }
-
-        const keys = [item.id, item.username, item.name, item.fullName, item.email]
-          .map((v) => normalizeText(v))
-          .filter(Boolean);
-
-        if (keys.includes(q) && typeof item.password === 'string' && item.password.trim()) {
-          if (item.passwordResetByAdminAt) {
-            return item.password.trim();
-          }
-        }
-      }
-    } catch {}
-  }
-
-  return null;
-}
-
-function getAccountPasswordCandidates(userObj: any): string[] {
-  if (!userObj || typeof userObj !== 'object') return [];
-  const hasAdminReset = Boolean(userObj.passwordResetByAdminAt);
-  const passwordUpdated = Boolean(
-    userObj.passwordUpdated ||
-      userObj.hasUpdatedPassword ||
-      userObj.isPasswordUpdated ||
-      userObj.newPassword ||
-      userObj.updatedPassword
-  );
-
-  const rawList =
-    hasAdminReset || passwordUpdated
-      ? [
-          userObj.password,
-          userObj.newPassword,
-          userObj.updatedPassword,
-          userObj.studentPassword
-        ]
-      : [
-          userObj.password,
-          userObj.newPassword,
-          userObj.pass,
-          userObj.studentPassword,
-          userObj.defaultPassword
-        ];
-
-  return Array.from(
-    new Set(
-      rawList
-        .map((p) => String(p || '').trim())
-        .filter((p) => Boolean(p))
-    )
-  );
-}
-
-function applyStudentNewPasswordEverywhere(
-  identifiers: Array<string | undefined>,
-  newPassword: string
-): void {
-  if (typeof window === 'undefined') return;
-  const cleanNewPwd = String(newPassword || '').trim();
-  if (!cleanNewPwd) return;
-
-  const targetKeys = new Set(
-    identifiers
-      .map((v) => normalizeText(v))
-      .filter(Boolean)
-  );
-  if (targetKeys.size === 0) return;
-
-  const matchesStudent = (st: any): boolean => {
-    if (!st || typeof st !== 'object') return false;
-    const keys = [
-      st.id,
-      st.studentId,
-      st.studentCode,
-      st.name,
-      st.fullName,
-      st.studentName,
-      st.username
-    ]
-      .map((k) => normalizeText(k))
-      .filter(Boolean);
-    return keys.some((k) => targetKeys.has(k));
-  };
-
-  const rewriteStudentRecord = (st: any) => {
-    if (!matchesStudent(st)) return st;
-
-    const updated: any = {
-      ...st,
-      password: cleanNewPwd,
-      newPassword: cleanNewPwd,
-      updatedPassword: cleanNewPwd,
-      studentPassword: cleanNewPwd,
-      passwordUpdated: true,
-      hasUpdatedPassword: true,
-      isPasswordUpdated: true,
-      mustChangePassword: false,
-      passwordUpdatedAt: new Date().toISOString()
-    };
-
-    delete updated.oldPassword;
-    delete updated.previousPassword;
-    delete updated.defaultPassword;
-    delete updated.tempPassword;
-    delete updated.temporaryPassword;
-    delete updated.pass;
-
-    return updated;
-  };
-
-  for (const key of STUDENT_LOGIN_LIST_KEYS) {
-    try {
-      const raw = localStorage.getItem(key);
-      if (!raw) continue;
-      const parsed = JSON.parse(raw);
-
-      if (Array.isArray(parsed)) {
-        safeStorageSet(key, JSON.stringify(parsed.map(rewriteStudentRecord)));
-      } else if (parsed && typeof parsed === 'object') {
-        const nextObj: any = { ...parsed };
-        if (Array.isArray(nextObj.students)) {
-          nextObj.students = nextObj.students.map(rewriteStudentRecord);
-        }
-        if (Array.isArray(nextObj.users)) {
-          nextObj.users = nextObj.users.map(rewriteStudentRecord);
-        }
-        safeStorageSet(key, JSON.stringify(nextObj));
-      }
-    } catch {}
-  }
-
-  try {
-    const rawPassMap = localStorage.getItem('student_password_overrides');
-    const passMap = rawPassMap ? JSON.parse(rawPassMap) : {};
-    const nextMap = passMap && typeof passMap === 'object' ? { ...passMap } : {};
-
-    for (const idVal of identifiers) {
-      const cleanId = String(idVal || '').trim();
-      if (cleanId) {
-        nextMap[cleanId] = cleanNewPwd;
-        nextMap[normalizeText(cleanId)] = cleanNewPwd;
-      }
-    }
-    safeStorageSet('student_password_overrides', JSON.stringify(nextMap));
-  } catch {}
-
-  for (const idVal of identifiers) {
-    const cleanId = String(idVal || '').trim();
-    if (!cleanId) continue;
-    safeStorageSet(`student_pass_updated_${cleanId}`, 'true');
-  }
-
-  try {
-    window.dispatchEvent(new CustomEvent('student-password-updated'));
-  } catch {}
-}
-
-function findMatchingLocalTeacherByNameAndEmail(fullName: string, email: string): any | null {
-  if (typeof window === 'undefined') return null;
-  const targetName = normalizeText(fullName);
-  const targetEmail = normalizeEmail(email);
-  if (!targetName || !targetEmail) return null;
-
-  for (const listKey of TEACHER_LOGIN_LIST_KEYS) {
-    try {
-      const raw = localStorage.getItem(listKey);
-      if (!raw) continue;
-      const parsed = JSON.parse(raw);
-      const list = Array.isArray(parsed)
-        ? parsed
-        : Array.isArray(parsed?.teachers)
-        ? parsed.teachers
-        : Array.isArray(parsed?.users)
-        ? parsed.users
-        : [];
-
-      for (const item of list) {
-        if (!item || typeof item !== 'object') continue;
-        if (item.role && String(item.role).toLowerCase() !== 'teacher') continue;
-
-        const itemNames = [item.name, item.fullName, item.teacherName]
-          .map((n) => normalizeText(n))
-          .filter(Boolean);
-        const itemEmail = normalizeEmail(item.email || item.teacherEmail);
-
-        if (itemNames.includes(targetName) && itemEmail && itemEmail === targetEmail) {
-          return item;
-        }
-      }
-    } catch {}
-  }
-
-  return null;
-}
-
-export default function LoginPage({ onLoginSuccess, onBackToCheckin }: LoginProps) {
+export default function LoginPage({ onLoginSuccess }: LoginProps) {
   const [role, setRole] = useState<AuthUser['role']>('teacher');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -599,13 +118,11 @@ export default function LoginPage({ onLoginSuccess, onBackToCheckin }: LoginProp
   const [forgotUsername, setForgotUsername] = useState('');
   const [resolvedStudentCode, setResolvedStudentCode] = useState('');
   const [recoveryVerificationCode, setRecoveryVerificationCode] = useState('');
-  const [verifiedOtpId, setVerifiedOtpId] = useState('');
   const [newResetPassword, setNewResetPassword] = useState('');
   const [confirmResetPassword, setConfirmResetPassword] = useState('');
   const [showResetPassword, setShowResetPassword] = useState(false);
 
   const [needsVerification, setNeedsVerification] = useState(false);
-  const [pendingFaceMode, setPendingFaceMode] = useState<'ENROLL' | 'PENDING_VERIFY'>('ENROLL');
   const [pendingStudentData, setPendingStudentData] = useState<any>(null);
   const [capturedPhoto, setCapturedPhoto] = useState<string | null>(null);
 
@@ -619,7 +136,7 @@ export default function LoginPage({ onLoginSuccess, onBackToCheckin }: LoginProp
       'Content-Type': 'application/json',
       ...(options.headers as Record<string, string>)
     };
-    if (token) headers['Authorization'] = `Bearer ${token}`;
+    if (token && !headers['Authorization']) headers['Authorization'] = `Bearer ${token}`;
 
     const controller = new AbortController();
     const timeoutId = window.setTimeout(() => controller.abort(), API_TIMEOUT_MS);
@@ -744,7 +261,6 @@ export default function LoginPage({ onLoginSuccess, onBackToCheckin }: LoginProp
     setCapturedPhoto(null);
     setResolvedStudentCode('');
     setRecoveryVerificationCode('');
-    setVerifiedOtpId('');
     setNewResetPassword('');
     setConfirmResetPassword('');
     setShowResetPassword(false);
@@ -753,26 +269,19 @@ export default function LoginPage({ onLoginSuccess, onBackToCheckin }: LoginProp
     setLightingCaution('');
   };
 
-  const handleCloseFaceVerification = () => {
+  const handleClosePhotoStep = () => {
     stopCamera();
     setNeedsVerification(false);
-    setPendingFaceMode('ENROLL');
     setPendingStudentData(null);
     setCapturedPhoto(null);
     setLightingCaution('');
-    setErrorMessage('Facial verification cancelled.');
+    setErrorMessage('Photo cancelled. You need one photo to continue.');
   };
 
   const handleLookupForgotAccount = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleanQuery = forgotUsername.trim();
-    if (!cleanQuery) {
-      setErrorMessage(MSG_ID_NOT_EXIST);
-      return;
-    }
-
-    const localStudent = findLocalStudentByIdOrName(cleanQuery);
-    if (hasAnyLocalStudentRecords() && !localStudent) {
+    const identifier = forgotUsername.trim();
+    if (!identifier) {
       setErrorMessage(MSG_ID_NOT_EXIST);
       return;
     }
@@ -780,174 +289,68 @@ export default function LoginPage({ onLoginSuccess, onBackToCheckin }: LoginProp
     setIsLoading(true);
     setErrorMessage('');
     setSuccessMessage('');
-    setVerifiedOtpId('');
     setRecoveryVerificationCode('');
-
     try {
       const { ok, data } = await apiFetch('/api/auth/forgot-password', {
         method: 'POST',
-        body: JSON.stringify({
-          identifier: cleanQuery,
-          studentCode: cleanQuery,
-          name: cleanQuery
-        })
+        body: JSON.stringify({ identifier })
       });
-
-      if (ok && data?.success) {
-        if (data?.found === false) {
-          setErrorMessage(data?.error || MSG_ID_NOT_EXIST);
-          return;
-        }
-
-        const codeFromServer = String(
-          data?.studentCode || localStudent?.studentCode || cleanQuery
-        ).trim();
-        const resolvedName = String(data?.name || localStudent?.name || cleanQuery).trim();
-
-        upsertStudentRecoveryRequest({
-          studentId: String(data?.studentId || localStudent?.id || ''),
-          studentCode: codeFromServer,
-          studentName: resolvedName,
-          requestType: 'otp_reset'
-        });
-
-        setResolvedStudentCode(codeFromServer);
-        setForgotStep('otp_reset');
-        setSuccessMessage(
-          data?.message ||
-            'Request sent to Admin. Enter the 6-digit OTP from Admin to unlock password change.'
-        );
+      if (!ok || !data?.success) {
+        setErrorMessage(data?.error || 'The request was not sent. Please try again.');
         return;
       }
-
-      if (ok) {
-        setErrorMessage(data?.error || MSG_ID_NOT_EXIST);
-        return;
-      }
+      setResolvedStudentCode(identifier);
+      setForgotStep('otp_reset');
+      setSuccessMessage(data.message);
     } catch {
-      // Fallback to local lookup if server unreachable
+      setErrorMessage(MSG_NO_CONNECTION);
     } finally {
       setIsLoading(false);
     }
-
-    if (!localStudent) {
-      setErrorMessage(MSG_ID_NOT_EXIST);
-      return;
-    }
-
-    upsertStudentRecoveryRequest({
-      studentId: localStudent.id,
-      studentCode: localStudent.studentCode,
-      studentName: localStudent.name,
-      requestType: 'otp_reset'
-    });
-
-    setResolvedStudentCode(localStudent.studentCode || cleanQuery);
-    setForgotStep('otp_reset');
-    setSuccessMessage(
-      'Request sent to Admin. Enter the 6-digit OTP from Admin to unlock password change.'
-    );
   };
 
   const handleVerifyOtpOnly = async (e: React.FormEvent) => {
     e.preventDefault();
-    const targetCode = (resolvedStudentCode || forgotUsername).trim();
-    const cleanOtp = recoveryVerificationCode.replace(/\D/g, '');
-
-    if (!targetCode) {
-      setErrorMessage(MSG_ID_NOT_EXIST);
-      return;
-    }
-
-    if (!/^\d{6}$/.test(cleanOtp)) {
+    const code = recoveryVerificationCode.replace(/\D/g, '');
+    if (!/^\d{6}$/.test(code)) {
       setErrorMessage('Invalid OTP: must be 6 digits only (numbers only, no letters).');
-      return;
-    }
-
-    const localOtpCheck = verifyStudentRecoveryOtp(targetCode, cleanOtp);
-    if (localOtpCheck.reason === 'already_used') {
-      setErrorMessage('This one-time verification code has already been used.');
-      return;
-    }
-    if (localOtpCheck.reason === 'expired') {
-      setErrorMessage('This 1-week verification code has expired. Request a new code from Admin.');
       return;
     }
 
     setIsLoading(true);
     setErrorMessage('');
     setSuccessMessage('');
-
     try {
       const { ok, data } = await apiFetch('/api/auth/verify-otp', {
         method: 'POST',
-        body: JSON.stringify({
-          studentCode: targetCode,
-          identifier: targetCode,
-          code: cleanOtp,
-          otp: cleanOtp
-        })
+        body: JSON.stringify({ studentCode: (resolvedStudentCode || forgotUsername).trim(), code })
       });
-
-      if (ok && data?.success) {
-        setVerifiedOtpId(localOtpCheck.request?.id || '');
-        setNewResetPassword('');
-        setConfirmResetPassword('');
-        setShowResetPassword(false);
-        setForgotStep('set_new_password');
-        setSuccessMessage('OTP verified! You can now set your new password.');
+      if (!ok || !data?.success) {
+        setErrorMessage(data?.error || 'The code could not be checked. Please try again.');
         return;
       }
+      setNewResetPassword('');
+      setConfirmResetPassword('');
+      setShowResetPassword(false);
+      setForgotStep('set_new_password');
+      setSuccessMessage('OTP verified! You can now set your new password.');
     } catch {
-      // Fallback to local OTP verification
+      setErrorMessage(MSG_NO_CONNECTION);
     } finally {
       setIsLoading(false);
     }
-
-    if (!localOtpCheck.valid || !localOtpCheck.request) {
-      setErrorMessage('Invalid Student ID or 6-digit verification code.');
-      return;
-    }
-
-    setVerifiedOtpId(localOtpCheck.request.id);
-    setNewResetPassword('');
-    setConfirmResetPassword('');
-    setShowResetPassword(false);
-    setForgotStep('set_new_password');
-    setSuccessMessage('OTP verified! You can now set your new password.');
   };
 
   const handleResetPasswordWithOtp = async (e: React.FormEvent) => {
     e.preventDefault();
-    const targetCode = (resolvedStudentCode || forgotUsername).trim();
-    const cleanOtp = recoveryVerificationCode.replace(/\D/g, '');
-    const cleanPwd = newResetPassword.trim();
-    const cleanConfirm = confirmResetPassword.trim();
-
-    if (!targetCode) {
-      setErrorMessage(MSG_ID_NOT_EXIST);
-      return;
-    }
-    if (!/^\d{6}$/.test(cleanOtp)) {
-      setErrorMessage('Invalid OTP: must be 6 digits only (numbers only).');
-      return;
-    }
-    if (cleanPwd.length < 6) {
+    const studentCode = (resolvedStudentCode || forgotUsername).trim();
+    const newPassword = newResetPassword.trim();
+    if (newPassword.length < 6) {
       setErrorMessage('New password must be at least 6 characters.');
       return;
     }
-    if (cleanPwd !== cleanConfirm) {
+    if (newPassword !== confirmResetPassword.trim()) {
       setErrorMessage('Passwords do not match.');
-      return;
-    }
-
-    const localOtpCheck = verifyStudentRecoveryOtp(targetCode, cleanOtp);
-    if (localOtpCheck.reason === 'already_used') {
-      setErrorMessage('This one-time verification code has already been used.');
-      return;
-    }
-    if (localOtpCheck.reason === 'expired') {
-      setErrorMessage('This 1-week verification code has expired. Request a new code from Admin.');
       return;
     }
 
@@ -957,58 +360,22 @@ export default function LoginPage({ onLoginSuccess, onBackToCheckin }: LoginProp
       const { ok, data } = await apiFetch('/api/auth/reset-password', {
         method: 'POST',
         body: JSON.stringify({
-          studentCode: targetCode,
-          identifier: targetCode,
-          code: cleanOtp,
-          otp: cleanOtp,
-          newPassword: cleanPwd
+          studentCode,
+          code: recoveryVerificationCode.replace(/\D/g, ''),
+          newPassword
         })
       });
-
-      const matchedStudent = findLocalStudentByIdOrName(targetCode);
-      const allIdentifiers = [
-        targetCode,
-        forgotUsername.trim(),
-        localOtpCheck.request?.studentId,
-        localOtpCheck.request?.studentCode,
-        localOtpCheck.request?.studentName,
-        matchedStudent?.id,
-        matchedStudent?.studentCode,
-        matchedStudent?.name
-      ];
-
       if (!ok || !data?.success) {
-        if (!localOtpCheck.valid || !localOtpCheck.request) {
-          setErrorMessage(
-            data?.error || 'Invalid Student ID or 6-digit verification code. Coordinate with Admin.'
-          );
-          return;
-        }
+        setErrorMessage(data?.error || 'The password was not changed. Please try again.');
+        return;
       }
-
-      applyStudentNewPasswordEverywhere(allIdentifiers, cleanPwd);
-
-      if (localOtpCheck.valid && localOtpCheck.request) {
-        consumeStudentRecoveryOtp(verifiedOtpId || localOtpCheck.request.id);
-      }
-
-      if (capturedPhoto) {
-        saveStudentFaceVerification(
-          { studentCode: targetCode, name: forgotUsername.trim() },
-          capturedPhoto
-        );
-      }
-
-      setSuccessMessage(
-        data?.message ||
-          'New password saved and old password removed! You can now sign in with your new password.'
-      );
-      setRole('student');
-      setUsername(targetCode);
-      setPassword(cleanPwd);
       handleCloseForgotModal();
+      setRole('student');
+      setUsername(studentCode);
+      setPassword('');
+      setSuccessMessage(data.message);
     } catch {
-      setErrorMessage('Unable to reset password. Please check your connection.');
+      setErrorMessage(MSG_NO_CONNECTION);
     } finally {
       setIsLoading(false);
     }
@@ -1053,41 +420,22 @@ export default function LoginPage({ onLoginSuccess, onBackToCheckin }: LoginProp
         return;
       }
 
-      const updatedStudent = {
-        ...(data.user || pendingAuthPayload.user),
-        mustChangePassword: false,
-        passwordUpdated: true,
-        password: cleanNew
-      };
-      const tok = pendingAuthPayload.token;
-
-      applyStudentNewPasswordEverywhere(
-        [
-          updatedStudent?.id,
-          updatedStudent?.studentCode,
-          updatedStudent?.name,
-          updatedStudent?.username
-        ],
-        cleanNew
-      );
+      const updatedStudent = data.user || pendingAuthPayload.user;
+      const token = pendingAuthPayload.token;
 
       setMustChangeStudentPw(false);
       setPendingAuthPayload(null);
       setNewPersonalPassword('');
       setConfirmPersonalPassword('');
-      setPassword(cleanNew);
+      setPassword('');
 
-      const inPending = isStudentInPendingFaceVerification(updatedStudent);
-      const needsEnroll = isStudentNeedsFaceEnrollment(updatedStudent);
-      if (inPending || needsEnroll) {
-        clearStudentFaceVerification(updatedStudent);
-        setPendingFaceMode(inPending ? 'PENDING_VERIFY' : 'ENROLL');
-        setPendingStudentData({ user: updatedStudent, token: tok });
+      if (needsFirstPhoto(updatedStudent)) {
+        setPendingStudentData({ user: updatedStudent, token });
         setNeedsVerification(true);
         return;
       }
 
-      completeUserLogin(updatedStudent, tok);
+      completeUserLogin(updatedStudent, token);
     } catch {
       setErrorMessage('Server error while updating password.');
     } finally {
@@ -1112,100 +460,22 @@ export default function LoginPage({ onLoginSuccess, onBackToCheckin }: LoginProp
     setErrorMessage('');
     setLightingCaution('');
     try {
-      const stObj = pendingStudentData?.user || pendingStudentData || {};
-      const resolvedId = String(stObj.id || stObj.studentId || '').trim();
-      const resolvedCode = String(stObj.studentCode || '').trim();
-      const resolvedName = String(
-        stObj.name || stObj.studentName || stObj.username || username.trim()
-      ).trim();
-
-      const studentIdentity = {
-        id: resolvedId || resolvedName,
-        studentCode: resolvedCode,
-        name: resolvedName,
-        username: resolvedName
-      };
-
-      const isEnroll = pendingFaceMode === 'ENROLL';
-      const challengePurpose = isEnroll ? 'ENROLL' : 'LOGIN';
-      const challengeRes = await apiFetch('/api/face/challenge', {
-        method: 'POST',
-        body: JSON.stringify({
-          studentId: studentIdentity.id,
-          studentCode: resolvedCode,
-          purpose: challengePurpose
-        })
+      const { ok, data } = await apiFetch('/api/student/profile', {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${pendingStudentData?.token}` },
+        body: JSON.stringify({ photoUrl: capturedPhoto })
       });
-
-      if (!challengeRes.ok || !challengeRes.data?.nonce) {
-        setErrorMessage(
-          challengeRes.data?.error || 'Unable to start facial verification challenge.'
-        );
+      if (!ok || !data?.success) {
+        setErrorMessage(data?.error || 'Your photo was not saved. Please try again.');
         return;
       }
 
-      const endpoint = isEnroll ? '/api/face/enroll' : '/api/face/verify';
-      const verifyPayload = isEnroll
-        ? {
-            studentId: studentIdentity.id,
-            studentCode: resolvedCode,
-            nonce: challengeRes.data.nonce,
-            photoDataUrl: capturedPhoto
-          }
-        : {
-            studentId: studentIdentity.id,
-            studentCode: resolvedCode,
-            purpose: 'LOGIN',
-            nonce: challengeRes.data.nonce,
-            photoDataUrl: capturedPhoto
-          };
-
-      const faceRes = await apiFetch(endpoint, {
-        method: 'POST',
-        body: JSON.stringify(verifyPayload)
-      });
-
-      if (
-        !faceRes.ok ||
-        faceRes.data?.success === false ||
-        faceRes.data?.verified === false
-      ) {
-        setErrorMessage(
-          faceRes.data?.error ||
-            'Facial verification failed. Please ensure your face is clearly visible in a bright area.'
-        );
-        return;
-      }
-
-      saveStudentFaceVerification(studentIdentity, capturedPhoto);
-
-      const existingDisplayPhoto =
-        readStudentPhotoGlobal({ id: resolvedId, studentCode: resolvedCode, name: resolvedName }) ||
-        stObj.photoUrl ||
-        '';
-
-      const clearedUser = {
-        ...stObj,
-        id: resolvedId || resolvedName,
-        studentCode: resolvedCode,
-        name: resolvedName,
-        username: stObj.username || resolvedName,
-        role: 'student',
-        isVerified: true,
-        faceVerified: true,
-        faceVerificationStatus: 'VERIFIED',
-        pendingFaceVerification: false,
-        faceResetRequired: false,
-        photoUrl: existingDisplayPhoto,
-        avatar: existingDisplayPhoto
-      };
-
+      const { user, token } = pendingStudentData;
       stopCamera();
       setNeedsVerification(false);
-      setPendingFaceMode('ENROLL');
       setPendingStudentData(null);
       setCapturedPhoto(null);
-      completeUserLogin(clearedUser, pendingStudentData?.token);
+      completeUserLogin({ ...user, isVerified: true, photoUrl: data.photoUrl }, token);
     } catch {
       setErrorMessage('Verification failed. Please try again.');
     } finally {
@@ -1213,73 +483,30 @@ export default function LoginPage({ onLoginSuccess, onBackToCheckin }: LoginProp
     }
   };
 
-  const recordTeacherCooldown = (key: string) => {
-    try {
-      const raw = localStorage.getItem(TEACHER_COOLDOWN_STORAGE_KEY);
-      const map = raw ? JSON.parse(raw) : {};
-      map[normalizeText(key)] = Date.now() + TEACHER_RESET_COOLDOWN_MS;
-      safeStorageSet(TEACHER_COOLDOWN_STORAGE_KEY, JSON.stringify(map));
-    } catch {}
-  };
-
   const handleVerifyTeacherAccount = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleanFullName = teacherResetFullName.trim();
-    const cleanEmail = teacherResetEmail.trim();
-
-    if (!cleanFullName || !cleanEmail) {
-      setErrorMessage(MSG_ACCOUNT_NOT_FOUND);
-      setSuccessMessage('');
-      setTeacherAccountVerified(false);
-      return;
-    }
-
     setIsLoading(true);
     setErrorMessage('');
     setSuccessMessage('');
     setTeacherAccountVerified(false);
-    setVerifiedTeacherRef(null);
-
     try {
       const { ok, data } = await apiFetch('/api/auth/verify-teacher-account', {
         method: 'POST',
         body: JSON.stringify({
-          fullName: cleanFullName,
-          name: cleanFullName,
-          email: cleanEmail
+          fullName: teacherResetFullName.trim(),
+          email: teacherResetEmail.trim()
         })
       });
-
-      if (ok && data?.success && data?.matched) {
-        setTeacherAccountVerified(true);
-        setVerifiedTeacherRef({
-          id: data.teacherId ? String(data.teacherId) : undefined,
-          username: data.username ? String(data.username) : undefined
-        });
-        setSuccessMessage(MSG_ACCOUNT_FOUND);
+      if (!ok || !data?.matched) {
+        setErrorMessage(data?.error || MSG_ACCOUNT_NOT_FOUND);
         return;
       }
-
-      if (ok || (data && typeof data.matched === 'boolean')) {
-        setErrorMessage(MSG_ACCOUNT_NOT_FOUND);
-        return;
-      }
+      setTeacherAccountVerified(true);
+      setSuccessMessage(MSG_ACCOUNT_FOUND);
     } catch {
-      // Fall through to local account check
+      setErrorMessage(MSG_NO_CONNECTION);
     } finally {
       setIsLoading(false);
-    }
-
-    const localMatch = findMatchingLocalTeacherByNameAndEmail(cleanFullName, cleanEmail);
-    if (localMatch) {
-      setTeacherAccountVerified(true);
-      setVerifiedTeacherRef({
-        id: localMatch.id ? String(localMatch.id) : undefined,
-        username: localMatch.username ? String(localMatch.username) : undefined
-      });
-      setSuccessMessage(MSG_ACCOUNT_FOUND);
-    } else {
-      setErrorMessage(MSG_ACCOUNT_NOT_FOUND);
     }
   };
 
@@ -1290,136 +517,40 @@ export default function LoginPage({ onLoginSuccess, onBackToCheckin }: LoginProp
       return;
     }
 
-    const cleanFullName = teacherResetFullName.trim();
-    const cleanEmail = teacherResetEmail.trim();
-
     setIsLoading(true);
     setErrorMessage('');
     setSuccessMessage('');
-
-    const requestPayload = {
-      id: `reset_${Date.now()}`,
-      teacherId: verifiedTeacherRef?.id || '',
-      username: verifiedTeacherRef?.username || cleanFullName,
-      fullName: cleanFullName,
-      email: cleanEmail,
-      role: 'teacher' as const,
-      note: teacherResetNote.trim(),
-      status: 'pending' as const,
-      requestedAt: new Date().toISOString()
-    };
-
-    const saveLocalRequestIfNotDuplicate = () => {
-      try {
-        const existing = JSON.parse(localStorage.getItem(TEACHER_RESET_STORAGE_KEY) || '[]');
-        const list = Array.isArray(existing) ? existing : [];
-        const hasPending = list.some(
-          (item: any) =>
-            normalizeText(item?.fullName || item?.username) === normalizeText(cleanFullName) &&
-            normalizeEmail(item?.email) === normalizeEmail(cleanEmail) &&
-            String(item?.status || 'pending').toLowerCase() === 'pending'
-        );
-        if (!hasPending) {
-          list.unshift(requestPayload);
-          safeStorageSet(TEACHER_RESET_STORAGE_KEY, JSON.stringify(list));
-        }
-      } catch {}
-    };
-
     try {
       const { ok, data } = await apiFetch('/api/auth/teacher-password-reset-request', {
         method: 'POST',
-        body: JSON.stringify(requestPayload)
+        body: JSON.stringify({
+          fullName: teacherResetFullName.trim(),
+          email: teacherResetEmail.trim(),
+          note: teacherResetNote.trim()
+        })
       });
-
-      recordTeacherCooldown(verifiedTeacherRef?.id || cleanEmail);
-      saveLocalRequestIfNotDuplicate();
-
+      if (!ok || !data?.success) {
+        setErrorMessage(data?.error || 'The request was not sent. Please try again.');
+        return;
+      }
       setIsTeacherResetRequest(false);
       setTeacherAccountVerified(false);
-      setVerifiedTeacherRef(null);
       setTeacherResetFullName('');
       setTeacherResetEmail('');
       setTeacherResetNote('');
       setPassword('');
-      setSuccessMessage(
-        ok && data?.success !== false
-          ? 'Verification step recorded. Password reset request sent for Admin approval.'
-          : 'Verification step recorded for Admin approval.'
-      );
+      setSuccessMessage(data.message);
     } catch {
-      recordTeacherCooldown(verifiedTeacherRef?.id || cleanEmail);
-      saveLocalRequestIfNotDuplicate();
-
-      setIsTeacherResetRequest(false);
-      setTeacherAccountVerified(false);
-      setVerifiedTeacherRef(null);
-      setTeacherResetFullName('');
-      setTeacherResetEmail('');
-      setTeacherResetNote('');
-      setPassword('');
-      setSuccessMessage('Verification step recorded for Admin approval.');
+      setErrorMessage(MSG_NO_CONNECTION);
     } finally {
       setIsLoading(false);
     }
   };
 
-  function cleanPasswordValue(userObj: any, fallbackPwd: string): string {
-    const candidates = getAccountPasswordCandidates(userObj);
-    return candidates.includes(fallbackPwd.trim())
-      ? fallbackPwd.trim()
-      : candidates[0] || fallbackPwd.trim();
-  }
-
-  const completeUserLogin = (userObj: any, token?: string) => {
-    const isStudent = (userObj.role || role) === 'student';
-    const rawPhoto = isStudent
-      ? userObj.photoUrl || userObj.avatar || readStudentPhotoGlobal(userObj) || ''
-      : userObj.photoUrl || userObj.avatar || userObj.photo || '';
-    const resolvedPhoto = typeof rawPhoto === 'string' ? rawPhoto : '';
-
-    const normalizedUser: AuthUser = {
-      ...userObj,
-      id: String(userObj.id || userObj.studentId || userObj.username || userObj.name || '').trim(),
-      studentCode: String(userObj.studentCode || '').trim() || undefined,
-      name: String(
-        userObj.name || userObj.fullName || userObj.studentName || userObj.username || ''
-      ).trim(),
-      username: String(
-        userObj.username || userObj.name || userObj.fullName || userObj.studentName || ''
-      ).trim(),
-      role: (userObj.role || role) as AuthUser['role'],
-      ...(isStudent
-        ? {
-            faceVerified: hasStudentFaceVerification(userObj) || Boolean(userObj.isVerified),
-            photoUrl: resolvedPhoto,
-            avatar: resolvedPhoto
-          }
-        : resolvedPhoto
-        ? { photoUrl: resolvedPhoto, avatar: resolvedPhoto }
-        : {})
-    };
-
-    const storageUser: AuthUser = {
-      ...normalizedUser,
-      photoUrl:
-        typeof normalizedUser.photoUrl === 'string' && normalizedUser.photoUrl.startsWith('data:')
-          ? ''
-          : normalizedUser.photoUrl,
-      avatar:
-        typeof normalizedUser.avatar === 'string' && normalizedUser.avatar.startsWith('data:')
-          ? ''
-          : normalizedUser.avatar
-    };
-
-    const serializedUser = JSON.stringify(storageUser);
-    safeStorageSet('authUser', serializedUser);
-    safeStorageSet('user', serializedUser);
-    safeStorageSet('current_user', serializedUser);
-    if (token) {
-      safeStorageSet('token', token);
-    }
-    onLoginSuccess(normalizedUser);
+  const completeUserLogin = (user: any, token: string) => {
+    localStorage.setItem('token', token);
+    const photoUrl = user.role === 'teacher' ? teacherPhoto(user) : studentPhoto(user);
+    onLoginSuccess({ ...user, photoUrl });
   };
 
   const handleLogin = async (e: React.FormEvent) => {
@@ -1471,18 +602,10 @@ export default function LoginPage({ onLoginSuccess, onBackToCheckin }: LoginProp
           return;
         }
 
-        if (data.user.role === 'student') {
-          const inPending = isStudentInPendingFaceVerification(data.user);
-          const needsEnroll = isStudentNeedsFaceEnrollment(data.user);
-          if (inPending || needsEnroll) {
-            if (inPending || needsEnroll) {
-              clearStudentFaceVerification(data.user);
-            }
-            setPendingFaceMode(inPending ? 'PENDING_VERIFY' : 'ENROLL');
-            setPendingStudentData(data);
-            setNeedsVerification(true);
-            return;
-          }
+        if (needsFirstPhoto(data.user)) {
+          setPendingStudentData(data);
+          setNeedsVerification(true);
+          return;
         }
 
         completeUserLogin(data.user, data.token);
@@ -1500,7 +623,7 @@ export default function LoginPage({ onLoginSuccess, onBackToCheckin }: LoginProp
       if (err?.name === 'AbortError') {
         setErrorMessage('Sign-in timed out. Server is taking too long to respond.');
       } else {
-        setErrorMessage('Invalid ID/username or password');
+        setErrorMessage('Could not reach the server. Please try again.');
       }
     } finally {
       setIsLoading(false);
@@ -1734,7 +857,7 @@ export default function LoginPage({ onLoginSuccess, onBackToCheckin }: LoginProp
           <h2 className="text-2xl font-black tracking-tight">Recover Student Account</h2>
           <p className="text-xs text-gray-400">
             {forgotStep === 'lookup' &&
-              'Enter your ID number or full name to send a request to Admin for a 6-digit one-time OTP (valid for 1 week).'}
+              'Enter your ID number or full name to send a request to Admin for a 6-digit one-time OTP. The code works for 15 minutes after the Admin gives it to you.'}
             {forgotStep === 'otp_reset' &&
               'Enter the 6-digit OTP (numbers only) from Admin to verify and unlock password change.'}
             {forgotStep === 'set_new_password' &&
@@ -1945,13 +1068,11 @@ export default function LoginPage({ onLoginSuccess, onBackToCheckin }: LoginProp
         <div className="flex items-center justify-between relative z-10">
           <span className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-500/15 text-emerald-400 text-xs font-mono font-bold tracking-widest uppercase">
             <Shield size={14} />{' '}
-            {pendingFaceMode === 'PENDING_VERIFY'
-              ? 'Pending Face Verification'
-              : 'Biometric Security Required'}
+            Photo Required
           </span>
           <button
             type="button"
-            onClick={handleCloseFaceVerification}
+            onClick={handleClosePhotoStep}
             className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-gray-900 hover:bg-gray-800 text-gray-300 border border-gray-700 text-xs font-bold transition cursor-pointer"
           >
             <X size={15} /> <span>Close</span>
@@ -1960,14 +1081,11 @@ export default function LoginPage({ onLoginSuccess, onBackToCheckin }: LoginProp
 
         <div className="space-y-2 relative z-10">
           <h2 className="text-2xl font-black tracking-tight text-white">
-            {pendingFaceMode === 'PENDING_VERIFY'
-              ? 'Facial Verification Required'
-              : 'First-Time Facial Identity Lock'}
+            Take Your Profile Photo
           </h2>
           <p className="text-xs text-gray-400">
-            {pendingFaceMode === 'PENDING_VERIFY'
-              ? 'Your account requires facial verification. Complete camera verification in a bright area to continue.'
-              : 'Position your face clearly inside the circle in a well-lit area. Dark or unclear scans will show a caution.'}
+            Your teacher compares it with your check-in photos. Keep your face inside the circle, in a
+            well-lit area.
           </p>
         </div>
 
@@ -2012,7 +1130,7 @@ export default function LoginPage({ onLoginSuccess, onBackToCheckin }: LoginProp
                 onClick={handleRetake}
                 className="w-1/2 bg-gray-900 hover:bg-gray-800 text-gray-300 border border-gray-700 font-bold py-3.5 rounded-2xl text-xs flex items-center justify-center gap-2 transition cursor-pointer"
               >
-                <RefreshCw size={14} /> Retake Scan
+                <RefreshCw size={14} /> Retake Photo
               </button>
               <button
                 type="button"
@@ -2020,7 +1138,7 @@ export default function LoginPage({ onLoginSuccess, onBackToCheckin }: LoginProp
                 onClick={handleVerifyAndCompleteLogin}
                 className="w-1/2 bg-emerald-600 hover:bg-emerald-500 text-white font-bold py-3.5 rounded-2xl text-xs shadow-lg flex items-center justify-center gap-2 transition cursor-pointer disabled:opacity-50"
               >
-                <CheckCircle2 size={16} /> {isLoading ? 'Verifying...' : 'Verify & Enter'}
+                <CheckCircle2 size={16} /> {isLoading ? 'Saving...' : 'Save & Enter'}
               </button>
             </>
           ) : (
@@ -2029,14 +1147,14 @@ export default function LoginPage({ onLoginSuccess, onBackToCheckin }: LoginProp
               onClick={handleCapturePhoto}
               className="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-bold py-4 rounded-2xl text-xs shadow-lg flex items-center justify-center gap-2 transition cursor-pointer uppercase tracking-wider"
             >
-              <Camera size={18} /> Capture Biometric Face
+              <Camera size={18} /> Take Photo
             </button>
           )}
         </div>
 
         <button
           type="button"
-          onClick={handleCloseFaceVerification}
+          onClick={handleClosePhotoStep}
           className="w-full bg-gray-900 hover:bg-gray-800 text-gray-300 border border-gray-700 font-bold py-3 rounded-2xl text-xs flex items-center justify-center gap-1.5 transition cursor-pointer relative z-10"
         >
           <X size={15} /> <span>Cancel</span>
@@ -2047,13 +1165,7 @@ export default function LoginPage({ onLoginSuccess, onBackToCheckin }: LoginProp
 
   return (
     <div className="max-w-md mx-auto bg-white dark:bg-gray-900 rounded-3xl border border-gray-100 dark:border-gray-800 p-8 shadow-xl space-y-6">
-      <div className="flex items-center justify-between">
-        <button
-          onClick={onBackToCheckin}
-          className="flex items-center gap-1 text-xs font-bold text-gray-500 hover:text-indigo-600 transition cursor-pointer"
-        >
-          <ArrowLeft size={16} /> <span>Back to Check-In</span>
-        </button>
+      <div className="flex justify-end">
         <span className="text-xs font-mono bg-indigo-50 text-indigo-700 px-2.5 py-1 rounded-full font-bold">
           Secure Portal
         </span>
