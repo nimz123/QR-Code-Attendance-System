@@ -15,25 +15,31 @@ import {
   XCircle,
   MinusCircle,
   Upload,
-  Printer
+  Printer,
+  QrCode
 } from 'lucide-react';
-import {
-  readTeacherPhotoGlobal,
-  readStudentPhotoGlobal,
-  saveStudentPhotoGlobal,
-  STUDENT_LIST_KEYS,
-  TEACHER_LIST_KEYS
-} from './photoSync';
+import CheckInQrModal from './CheckInQrModal';
+import { cleanPhotoUrl, compressImageFile } from './photoSync';
+import { apiFetch } from '../lib/api';
+import { localDate } from '../lib/dates';
+import { useServerRefresh } from '../hooks/useServerRefresh';
 
 interface StudentAttendanceHistoryProps {
   studentName: string;
   onLogOut: () => void;
 }
 
-type AttendanceStatusType = 'Present' | 'Late' | 'Absent' | 'No Class' | 'Time Out';
+type AttendanceStatusType =
+  | 'Present'
+  | 'Late'
+  | 'Absent'
+  | 'Pending Approval'
+  | 'No Class'
+  | 'Time Out';
 
 interface AttendanceRecord {
   id: string;
+  classId: string | null;
   date: string; // YYYY-MM-DD
   time: string;
   timeIn?: string;
@@ -50,8 +56,8 @@ interface AttendanceRecord {
 interface TeacherCalendarNote {
   id: string;
   date: string; // YYYY-MM-DD
-  scheduleDate?: string;
-  isAdvance?: boolean;
+  timeIn?: string;
+  timeOut?: string;
   note: string;
   teacherId?: string;
   teacherName?: string;
@@ -78,11 +84,8 @@ interface RegisteredTeacherInfo {
   avatar: string;
   sectionName: string;
   subjectName: string;
-  subjects: string[];
   roomName: string;
 }
-
-const DAY_MS = 24 * 60 * 60 * 1000;
 
 const TWELVE_MONTHS = [
   'January',
@@ -98,97 +101,6 @@ const TWELVE_MONTHS = [
   'November',
   'December'
 ];
-
-const EXTRA_STUDENT_KEYS = [
-  'users',
-  'registered_users',
-  'accounts',
-  'student_accounts',
-  'enrolled_students',
-  'verified_students',
-  'student_verifications',
-  'admin_assigned_teacher_students'
-];
-
-const ATTENDANCE_STORAGE_KEYS = [
-  'attendance_records',
-  'student_attendance_records',
-  'attendance_logs',
-  'qr_attendance_records',
-  'teacher_attendance_records',
-  'student_dashboard_attendance'
-];
-
-const CALENDAR_NOTE_STORAGE_KEYS = [
-  'teacher_calendar_notes',
-  'calendar_notes',
-  'section_schedule_notes',
-  'teacher_schedule_notes',
-  'attendance_calendar_notes'
-];
-
-const TEACHER_API_ENDPOINTS = [
-  '/api/student/my-teachers',
-  '/api/student/teachers',
-  '/api/student/my-teacher',
-  '/api/student/teacher',
-  '/api/auth/me'
-];
-
-const ADMIN_TEACHER_KEYS = [
-  'admin_teachers',
-  'admin_teacher_list',
-  'registered_teachers',
-  'teacher_accounts',
-  'teachers',
-  ...TEACHER_LIST_KEYS
-];
-
-const ADMIN_ASSIGNMENT_KEYS = [
-  'admin_assigned_teacher_students',
-  'admin_teacher_assignments',
-  'teacher_assignments',
-  'assigned_teachers'
-];
-
-const ADMIN_SUBJECT_KEYS = [
-  'admin_subjects',
-  'admin_subjects_list',
-  'subjects',
-  'teacher_subjects',
-  'assigned_subjects'
-];
-
-const ADMIN_SECTION_KEYS = [
-  'admin_sections',
-  'admin_sections_list',
-  'teacher_sections',
-  'sections',
-  'class_sections',
-  'created_sections',
-  'teacher_class_sections'
-];
-
-const STUDENT_SYNC_KEYS = Array.from(
-  new Set([...STUDENT_LIST_KEYS, ...EXTRA_STUDENT_KEYS, 'admin_enrolled_students'])
-);
-
-const TEACHER_PROFILE_KEYS = [
-  'teacher_profile',
-  'current_teacher',
-  'active_teacher',
-  'teacher_user'
-];
-
-function getAuthToken(): string {
-  try {
-    for (const key of ['token', 'authToken', 'accessToken', 'jwt']) {
-      const val = localStorage.getItem(key) || sessionStorage.getItem(key);
-      if (val && val.trim()) return val.trim();
-    }
-  } catch {}
-  return '';
-}
 
 function cleanDisplayText(raw: unknown): string {
   if (raw === null || raw === undefined) return '';
@@ -212,617 +124,23 @@ function normalizeCompareName(raw: unknown): string {
     .toLowerCase();
 }
 
-function isGeneratedTeacherId(val: unknown): boolean {
-  const s = cleanDisplayText(val);
-  return !s || /^tr_\d+$/i.test(s) || /^t_\d+$/i.test(s) || /^teacher_\d+$/i.test(s);
-}
+// With several subjects in a day, the calendar shows the one that needs attention
+const WORST_FIRST: AttendanceStatusType[] = ['Absent', 'Late', 'Pending Approval', 'Present'];
 
-function isNoneValue(val: unknown): boolean {
-  const s = cleanDisplayText(val).toLowerCase();
-  return !s || s === 'none' || s === 'n/a' || s === 'null' || s === 'undefined';
-}
-
-function resolveCleanTeacherName(obj: any, fallback = ''): string {
-  const candidates = [
-    obj?.teacherName,
-    obj?.fullName,
-    obj?.name,
-    obj?.displayName,
-    obj?.assignedTeacherName
-  ]
-    .map((v) => cleanDisplayText(v).replace(/^Teacher\s+/i, '').trim())
-    .filter((v) => Boolean(v) && !isGeneratedTeacherId(v));
-
-  if (candidates.length > 0) return candidates[0];
-  const cleanFallback = cleanDisplayText(fallback).replace(/^Teacher\s+/i, '').trim();
-  return isGeneratedTeacherId(cleanFallback) ? '' : cleanFallback;
-}
-
-function resolveTeacherEmail(...sources: any[]): string {
-  for (const src of sources) {
-    if (!src || typeof src !== 'object') continue;
-    const found = [
-      src.email,
-      src.teacherEmail,
-      src.userEmail,
-      src.teacher?.email
-    ]
-      .map((v) => cleanDisplayText(v))
-      .find((v) => Boolean(v) && !isNoneValue(v));
-    if (found) return found;
-  }
-  return '';
-}
-
-function resolveRoomName(...sources: any[]): string {
-  for (const src of sources) {
-    if (!src || typeof src !== 'object') continue;
-    const roomVal = [
-      src.roomName,
-      src.room,
-      src.roomNumber,
-      src.classroom,
-      src.location,
-      Array.isArray(src.schedules) ? src.schedules[0]?.room : ''
-    ]
-      .map((v) => cleanDisplayText(v))
-      .find((v) => Boolean(v) && !isNoneValue(v));
-    if (roomVal) return roomVal;
-  }
-  return '';
-}
-
-function resolveSubjectValue(src: any, allowNameField = false): string {
-  if (!src || typeof src !== 'object') return '';
-  const rawSub = [
-    src.subjectName,
-    src.assignedSubjectName,
-    src.assignedSubject,
-    src.subject,
-    src.subjectTitle,
-    src.courseName,
-    src.course,
-    src.subject?.name,
-    src.subject?.subjectName,
-    ...(allowNameField ? [src.name] : [])
-  ]
-    .map((v) => cleanDisplayText(v))
-    .find((v) => Boolean(v) && !isNoneValue(v));
-  return rawSub || '';
-}
-
-function extractSubjectsFromSingleSource(src: any, allowNameField = false): string[] {
-  if (!src || typeof src !== 'object') return [];
-  const unique = new Map<string, string>();
-  const addSubject = (raw: unknown) => {
-    const clean = cleanDisplayText(raw);
-    if (!clean || isNoneValue(clean)) return;
-    const key = clean.toLowerCase();
-    if (!unique.has(key)) unique.set(key, clean);
-  };
-
-  const arrayProps = [
-    src.subjects,
-    src.subjectNames,
-    src.assignedSubjects,
-    src.handledSubjects,
-    src.teacherSubjects
-  ];
-
-  for (const arr of arrayProps) {
-    if (!Array.isArray(arr)) continue;
-    for (const item of arr) {
-      if (typeof item === 'string') {
-        item
-          .split(',')
-          .map((s) => s.trim())
-          .forEach(addSubject);
-      } else if (item && typeof item === 'object') {
-        addSubject(
-          item.name ||
-            item.subjectName ||
-            item.subject ||
-            item.title ||
-            item.courseName
-        );
-      }
-    }
-  }
-
-  const single = resolveSubjectValue(src, allowNameField);
-  if (single) {
-    single
-      .split(',')
-      .map((s) => s.trim())
-      .forEach(addSubject);
-  }
-
-  return Array.from(unique.values());
-}
-
-function resolveSectionFromSingleSource(src: any): {
-  hasExplicitSection: boolean;
-  value: string;
-} {
-  if (!src || typeof src !== 'object') {
-    return { hasExplicitSection: false, value: '' };
-  }
-
-  const sectionArrays = [src.sections, src.assignedSections, src.classSections];
-  for (const arr of sectionArrays) {
-    if (!Array.isArray(arr)) continue;
-    const names = arr
-      .map((item: any) =>
-        typeof item === 'string'
-          ? cleanDisplayText(item)
-          : cleanDisplayText(
-              item?.name ||
-                item?.sectionName ||
-                item?.section ||
-                item?.section_name ||
-                ''
-            )
-      )
-      .filter((v: string) => Boolean(v) && !isNoneValue(v));
-    if (names.length > 0) {
-      return { hasExplicitSection: true, value: names.join(', ') };
-    }
-    if (arr.length > 0) {
-      return { hasExplicitSection: true, value: '' };
-    }
-  }
-
-  const rawCandidates = [
-    src.sectionName,
-    src.section_name,
-    src.section,
-    src.assignedSection,
-    src.assigned_section,
-    src.classSection,
-    src.class_section,
-    src.gradeSection,
-    src.section?.name,
-    src.section?.sectionName,
-    src.section?.section_name
-  ];
-
-  for (const cand of rawCandidates) {
-    const cleaned = cleanDisplayText(cand);
-    if (cleaned) {
-      return {
-        hasExplicitSection: true,
-        value: isNoneValue(cleaned) ? '' : cleaned
-      };
-    }
-  }
-
-  return { hasExplicitSection: false, value: '' };
-}
-
-function isNoteStillValid(note: TeacherCalendarNote, nowMs = Date.now()): boolean {
-  const createdMs = note.createdAt ? Date.parse(note.createdAt) : NaN;
-  const baseMs = Number.isFinite(createdMs) ? createdMs : nowMs;
-
-  const hasAdvanceSchedule =
-    Boolean(note.scheduleDate || note.isAdvance) &&
-    Boolean(note.date) &&
-    (!note.createdAt || note.date !== note.createdAt.slice(0, 10));
-
-  const validDays = hasAdvanceSchedule || note.isAdvance ? 2 : 1;
-  const maxAgeMs = validDays * DAY_MS;
-
-  if (nowMs - baseMs > maxAgeMs) {
-    return false;
-  }
-
-  if (note.date && /^\d{4}-\d{2}-\d{2}$/.test(note.date)) {
-    const targetEndMs = Date.parse(`${note.date}T23:59:59`);
-    if (Number.isFinite(targetEndMs) && nowMs - targetEndMs > maxAgeMs) {
-      return false;
-    }
-  }
-
-  return true;
-}
-
-function purgeExpiredNotesFromStorage() {
-  const nowMs = Date.now();
-  for (const store of [localStorage, sessionStorage]) {
-    for (const key of CALENDAR_NOTE_STORAGE_KEYS) {
-      try {
-        const raw = store.getItem(key);
-        if (!raw) continue;
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          const kept = parsed.filter((item: any) =>
-            isNoteStillValid(
-              {
-                id: String(item?.id || ''),
-                date: String(item?.date || item?.scheduledDate || '').slice(0, 10),
-                scheduleDate: String(item?.scheduleDate || '').slice(0, 10),
-                isAdvance: Boolean(item?.isAdvance || item?.advance),
-                note: String(item?.note || item?.message || ''),
-                createdAt: String(item?.createdAt || '')
-              },
-              nowMs
-            )
-          );
-          if (kept.length !== parsed.length) {
-            store.setItem(key, JSON.stringify(kept));
-          }
-        }
-      } catch {}
-    }
-  }
-}
-
-function getStudentIdentityKeys(studentName?: string, extraId?: string): string[] {
-  const base = [studentName, extraId]
-    .map((v) => normalizeCompareName(v))
-    .filter(Boolean);
-
-  try {
-    for (const sKey of ['user', 'current_user', 'student_user', 'authUser']) {
-      const raw = localStorage.getItem(sKey);
-      if (!raw) continue;
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object') {
-        const role = String(parsed.role || parsed.userType || '').toLowerCase();
-        if (role && role !== 'student') continue;
-        [
-          parsed.id,
-          parsed.recordId,
-          parsed.studentId,
-          parsed.studentCode,
-          parsed.username,
-          parsed.name,
-          parsed.fullName,
-          parsed.email
-        ]
-          .map((v) => normalizeCompareName(v))
-          .filter(Boolean)
-          .forEach((k) => {
-            if (!base.includes(k)) base.push(k);
-          });
-      }
-    }
-  } catch {}
-
-  return base;
-}
-
-function matchesStudentItem(item: any, targetKeys: string[]): boolean {
-  if (!item || typeof item !== 'object' || targetKeys.length === 0) return false;
-  if (Array.isArray(item.students)) {
-    const insideStudents = item.students.some((st: any) => matchesStudentItem(st, targetKeys));
-    if (insideStudents) return true;
-  }
-  if (Array.isArray(item.assignedStudents)) {
-    const insideAssigned = item.assignedStudents.some((st: any) =>
-      matchesStudentItem(st, targetKeys)
-    );
-    if (insideAssigned) return true;
-  }
-  const itemKeys = [
-    item.id,
-    item.recordId,
-    item.studentId,
-    item.studentCode,
-    item.userId,
-    item.username,
-    item.name,
-    item.fullName,
-    item.studentName,
-    item.email
-  ]
-    .map((v) => normalizeCompareName(v))
-    .filter(Boolean);
-  return itemKeys.some((k) => targetKeys.includes(k));
-}
-
-function collectArrayFromStorageKey(store: Storage, key: string): any[] {
-  try {
-    const raw = store.getItem(key);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) return parsed;
-    if (parsed && typeof parsed === 'object') {
-      for (const prop of [
-        'items',
-        'data',
-        'list',
-        'records',
-        'students',
-        'teachers',
-        'sections',
-        'subjects',
-        'users',
-        'assignments',
-        'notes'
-      ]) {
-        if (Array.isArray(parsed[prop])) return parsed[prop];
-      }
-    }
-  } catch {}
-  return [];
-}
-
-function compressStudentPhotoDataUrl(
-  dataUrl: string,
-  maxSize = 480,
-  quality = 0.82
-): Promise<string> {
-  return new Promise((resolve) => {
-    if (!dataUrl || !dataUrl.startsWith('data:image/')) {
-      resolve(dataUrl);
-      return;
-    }
-    const img = new Image();
-    img.onload = () => {
-      try {
-        const w = img.naturalWidth || img.width || maxSize;
-        const h = img.naturalHeight || img.height || maxSize;
-        const scale = Math.min(1, maxSize / Math.max(w, h));
-        const targetW = Math.max(1, Math.round(w * scale));
-        const targetH = Math.max(1, Math.round(h * scale));
-        const canvas = document.createElement('canvas');
-        canvas.width = targetW;
-        canvas.height = targetH;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          resolve(dataUrl);
-          return;
-        }
-        ctx.drawImage(img, 0, 0, targetW, targetH);
-        resolve(canvas.toDataURL('image/jpeg', quality) || dataUrl);
-      } catch {
-        resolve(dataUrl);
-      }
-    };
-    img.onerror = () => resolve(dataUrl);
-    img.src = dataUrl;
-  });
-}
-
-function persistStudentProfileAndBroadcast(params: {
-  studentName: string;
-  studentId?: string;
-  photoUrl?: string;
-  newPassword?: string;
-  assignedTeacherId?: string;
-  assignedTeacherName?: string;
-  sectionName?: string;
-  subjectName?: string;
-  roomName?: string;
-}) {
-  if (typeof window === 'undefined') return;
-  const cleanName = String(params.studentName || '').trim();
-  const targetKeys = getStudentIdentityKeys(cleanName, params.studentId);
-  const photo = String(params.photoUrl || '').trim();
-  const pwd = String(params.newPassword || '').trim();
-  const isVer = Boolean(photo);
-
-  if (photo) {
-    try {
-      saveStudentPhotoGlobal(
-        {
-          id: params.studentId || cleanName,
-          name: cleanName,
-          username: cleanName
-        } as any,
-        photo
-      );
-    } catch {}
-  }
-
-  const patchStudentObj = (item: any) => {
-    if (!item || typeof item !== 'object') return item;
-    if (!matchesStudentItem(item, targetKeys)) return item;
-    const resolvedId = String(item.id || item.studentId || params.studentId || cleanName).trim();
-    const resolvedName = String(item.name || item.studentName || cleanName).trim();
-    return {
-      ...item,
-      id: resolvedId,
-      name: resolvedName,
-      username: String(item.username || resolvedName).trim(),
-      ...(photo ? { photoUrl: photo, avatar: photo } : {}),
-      ...(pwd
-        ? {
-            password: pwd,
-            newPassword: pwd,
-            pass: pwd,
-            studentPassword: pwd,
-            defaultPassword: '',
-            initialPassword: '',
-            passwordUpdated: true,
-            hasUpdatedPassword: true
-          }
-        : {}),
-      ...(isVer ? { isVerified: true, verificationStatus: 'Verified' } : {})
-    };
-  };
-
-  const fallbackRecord = {
-    id: params.studentId || cleanName,
-    name: cleanName,
-    username: cleanName,
-    role: 'student',
-    ...(photo ? { photoUrl: photo, avatar: photo } : {}),
-    ...(pwd
-      ? {
-          password: pwd,
-          newPassword: pwd,
-          pass: pwd,
-          studentPassword: pwd,
-          defaultPassword: '',
-          initialPassword: '',
-          passwordUpdated: true,
-          hasUpdatedPassword: true
-        }
-      : {}),
-    isVerified: isVer,
-    verificationStatus: isVer ? 'Verified' : 'Pending Verification'
-  };
-
-  try {
-    const allKnownKeys = Array.from(new Set([...STUDENT_SYNC_KEYS, ...EXTRA_STUDENT_KEYS]));
-    for (const key of allKnownKeys) {
-      if (ADMIN_ASSIGNMENT_KEYS.includes(key)) continue;
-      const raw = localStorage.getItem(key);
-      if (!raw) {
-        if (cleanName && (key === 'admin_enrolled_students' || key === 'enrolled_students')) {
-          localStorage.setItem(key, JSON.stringify([fallbackRecord]));
-        }
-        continue;
-      }
-
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        const exists = parsed.some((entry) => matchesStudentItem(entry, targetKeys));
-        const nextArr = exists
-          ? parsed.map((entry: any) => {
-              const role = String(entry?.role || entry?.userType || '').toLowerCase();
-              if (role && role !== 'student') return entry;
-              return patchStudentObj(entry);
-            })
-          : cleanName &&
-            (key === 'admin_enrolled_students' ||
-              key === 'enrolled_students' ||
-              key === 'registered_students')
-          ? [fallbackRecord, ...parsed]
-          : parsed;
-        localStorage.setItem(key, JSON.stringify(nextArr));
-      } else if (parsed && typeof parsed === 'object') {
-        const updatedObj = { ...parsed };
-        if (Array.isArray(parsed.students)) {
-          updatedObj.students = parsed.students.map(patchStudentObj);
-        }
-        if (Array.isArray(parsed.users)) {
-          updatedObj.users = parsed.users.map(patchStudentObj);
-        }
-        localStorage.setItem(key, JSON.stringify(updatedObj));
-      }
-    }
-
-    for (let i = 0; i < localStorage.length; i++) {
-      const dynKey = localStorage.key(i);
-      if (!dynKey || allKnownKeys.includes(dynKey) || ADMIN_ASSIGNMENT_KEYS.includes(dynKey)) {
-        continue;
-      }
-      if (dynKey === 'token' || ATTENDANCE_STORAGE_KEYS.includes(dynKey)) continue;
-      try {
-        const rawDyn = localStorage.getItem(dynKey);
-        if (!rawDyn || (!rawDyn.startsWith('[') && !rawDyn.startsWith('{'))) continue;
-        const parsedDyn = JSON.parse(rawDyn);
-        if (
-          Array.isArray(parsedDyn) &&
-          parsedDyn.some((entry) => matchesStudentItem(entry, targetKeys))
-        ) {
-          localStorage.setItem(dynKey, JSON.stringify(parsedDyn.map(patchStudentObj)));
-        }
-      } catch {}
-    }
-
-    for (const sessionKey of ['user', 'current_user', 'student_user', 'authUser']) {
-      const rawSess = localStorage.getItem(sessionKey);
-      if (!rawSess) continue;
-      const parsedSess = JSON.parse(rawSess);
-      if (parsedSess && typeof parsedSess === 'object') {
-        const role = String(parsedSess.role || parsedSess.userType || '').toLowerCase();
-        if (!role || role === 'student' || matchesStudentItem(parsedSess, targetKeys)) {
-          localStorage.setItem(sessionKey, JSON.stringify(patchStudentObj(parsedSess)));
-        }
-      }
-    }
-  } catch {}
-
-  try {
-    window.dispatchEvent(
-      new CustomEvent('student-profile-updated', { detail: fallbackRecord })
-    );
-    window.dispatchEvent(new Event('storage'));
-  } catch {}
-}
-
-function getTeacherDedupeKey(t: Partial<RegisteredTeacherInfo>): string {
-  const cleanId = cleanDisplayText(t.id).toLowerCase();
-  const cleanName = normalizeCompareName(t.name);
-  const cleanEmail = cleanDisplayText(t.email).toLowerCase();
-  if (cleanId && !isGeneratedTeacherId(cleanId)) return `id:${cleanId}`;
-  if (cleanName) return `name:${cleanName}`;
-  if (cleanEmail) return `email:${cleanEmail}`;
-  return cleanId ? `rawid:${cleanId}` : '';
-}
-
-function upsertTeacherAssignmentEntry(
-  map: Map<string, RegisteredTeacherInfo>,
-  incoming: {
-    id?: string;
-    name?: string;
-    email?: string;
-    avatar?: string;
-    sectionName?: string;
-    subjects?: string[];
-    roomName?: string;
-    replaceSubjects?: boolean;
-    replaceSection?: boolean;
-  }
-) {
-  const cleanName = resolveCleanTeacherName({ name: incoming.name }, incoming.name || '');
-  const cleanId = cleanDisplayText(incoming.id);
-  const cleanEmail = cleanDisplayText(incoming.email);
-  if (!cleanName && !cleanEmail && (!cleanId || isGeneratedTeacherId(cleanId))) return;
-
-  const key = getTeacherDedupeKey({ id: cleanId, name: cleanName, email: cleanEmail });
-  if (!key) return;
-
-  const existing = map.get(key);
-  const subjectMap = new Map<string, string>();
-
-  if (!incoming.replaceSubjects && existing?.subjects?.length) {
-    for (const s of existing.subjects) {
-      const clean = cleanDisplayText(s);
-      if (clean && !isNoneValue(clean)) subjectMap.set(clean.toLowerCase(), clean);
-    }
-  }
-  for (const s of incoming.subjects || []) {
-    const clean = cleanDisplayText(s);
-    if (clean && !isNoneValue(clean)) {
-      subjectMap.set(clean.toLowerCase(), clean);
-    }
-  }
-  const finalSubjects = Array.from(subjectMap.values());
-
-  const nextSectionRaw = cleanDisplayText(incoming.sectionName);
-  const validNextSection = nextSectionRaw && !isNoneValue(nextSectionRaw) ? nextSectionRaw : '';
-  const finalSection = incoming.replaceSection
-    ? validNextSection || cleanDisplayText(existing?.sectionName)
-    : validNextSection || cleanDisplayText(existing?.sectionName);
-
-  const nextRoomRaw = cleanDisplayText(incoming.roomName);
-  const finalRoom =
-    nextRoomRaw && !isNoneValue(nextRoomRaw) ? nextRoomRaw : cleanDisplayText(existing?.roomName);
-
-  map.set(key, {
-    id: cleanId || existing?.id || '',
-    name: cleanName || existing?.name || '',
-    email: cleanEmail || existing?.email || '',
-    avatar: cleanDisplayText(incoming.avatar) || existing?.avatar || '',
-    sectionName: finalSection,
-    subjectName: finalSubjects.join(', '),
-    subjects: finalSubjects,
-    roomName: finalRoom
-  });
+// A note counts as new again when the teacher changes its text
+function noteKey(note: TeacherCalendarNote): string {
+  return `${note.id}:${note.note}`;
 }
 
 export default function StudentAttendanceHistory({
   studentName,
   onLogOut
 }: StudentAttendanceHistoryProps) {
-  const [records, setRecords] = useState<AttendanceRecord[]>([]);
+  const [allRecords, setRecords] = useState<AttendanceRecord[]>([]);
+  const [subjectFilter, setSubjectFilter] = useState('ALL');
+  const [isQrOpen, setIsQrOpen] = useState(false);
   const [calendarNotes, setCalendarNotes] = useState<TeacherCalendarNote[]>([]);
   const [openedNoteIds, setOpenedNoteIds] = useState<string[]>([]);
-  const [adminAssignedSubjects, setAdminAssignedSubjects] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [currentPhotoUrl, setCurrentPhotoUrl] = useState<string>('');
@@ -853,10 +171,7 @@ export default function StudentAttendanceHistory({
   const [printDateFilter, setPrintDateFilter] = useState<string>('ALL');
 
   const todayDateStr = useMemo(() => {
-    return `${todayDate.getFullYear()}-${String(todayDate.getMonth() + 1).padStart(
-      2,
-      '0'
-    )}-${String(todayDate.getDate()).padStart(2, '0')}`;
+    return localDate(todayDate);
   }, [todayDate]);
 
   const todayFullDateLabel = useMemo(() => {
@@ -869,6 +184,7 @@ export default function StudentAttendanceHistory({
   }, [todayDate]);
 
   const [isSecurityOpen, setIsSecurityOpen] = useState(false);
+  const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -900,7 +216,7 @@ export default function StudentAttendanceHistory({
       setOpenedNoteIds((prev) => {
         const nextSet = new Set(prev);
         notesToMark.forEach((n) => {
-          if (n?.id) nextSet.add(String(n.id));
+          nextSet.add(noteKey(n));
         });
         const nextArr = Array.from(nextSet);
         try {
@@ -911,843 +227,6 @@ export default function StudentAttendanceHistory({
     },
     [openedNotesStorageKey]
   );
-
-  const isValidImageSource = useCallback((val: unknown): val is string => {
-    if (typeof val !== 'string') return false;
-    const trimmed = val.trim().replace(/^"+|"+$/g, '');
-    if (!trimmed || trimmed.length < 5 || trimmed.toLowerCase().includes('text/html')) return false;
-    return (
-      trimmed.startsWith('data:image/') ||
-      trimmed.startsWith('http://') ||
-      trimmed.startsWith('https://') ||
-      trimmed.startsWith('blob:') ||
-      trimmed.startsWith('/')
-    );
-  }, []);
-
-  const extractPhoto = useCallback(
-    (obj: any): string => {
-      if (!obj || typeof obj !== 'object') return '';
-      const candidates = [
-        obj.photoUrl,
-        obj.photoURL,
-        obj.avatar,
-        obj.avatarUrl,
-        obj.picture,
-        obj.image,
-        obj.photo,
-        obj.profilePic,
-        obj.profilePicture
-      ];
-      for (const c of candidates) {
-        if (isValidImageSource(c)) return c.trim().replace(/^"+|"+$/g, '');
-      }
-      return '';
-    },
-    [isValidImageSource]
-  );
-
-  const extractStrictTeacherPhoto = useCallback(
-    (obj: any): string => {
-      if (!obj || typeof obj !== 'object') return '';
-      const role = String(obj.role || obj.userType || '').toLowerCase();
-      const isStudentRecord =
-        role === 'student' ||
-        Boolean(obj.studentId || obj.studentName || obj.studentCode);
-
-      const candidates = isStudentRecord
-        ? [
-            obj.teacherPhoto,
-            obj.teacherAvatar,
-            obj.teacherPhotoUrl,
-            obj.teacher?.photoUrl,
-            obj.teacher?.avatar
-          ]
-        : [
-            obj.teacherPhoto,
-            obj.teacherAvatar,
-            obj.teacherPhotoUrl,
-            obj.teacher?.photoUrl,
-            obj.teacher?.avatar,
-            obj.photoUrl,
-            obj.photoURL,
-            obj.avatar,
-            obj.avatarUrl,
-            obj.picture,
-            obj.image,
-            obj.photo,
-            obj.profilePic,
-            obj.profilePicture
-          ];
-
-      for (const c of candidates) {
-        if (isValidImageSource(c)) return c.trim().replace(/^"+|"+$/g, '');
-      }
-      return '';
-    },
-    [isValidImageSource]
-  );
-
-  const resolveTeacherPhotoEverywhere = useCallback(
-    (teacherId?: string, teacherName?: string, teacherEmail?: string, candidateObj?: any) => {
-      const cleanId = cleanDisplayText(teacherId).toLowerCase();
-      const cleanName = normalizeCompareName(teacherName);
-      const cleanEmail = cleanDisplayText(teacherEmail).toLowerCase();
-
-      if (!cleanId && !cleanName && !cleanEmail) return '';
-
-      try {
-        const synced = readTeacherPhotoGlobal({
-          id: teacherId,
-          name: teacherName,
-          username: teacherName,
-          email: teacherEmail
-        });
-        if (isValidImageSource(synced)) return synced.trim().replace(/^"+|"+$/g, '');
-      } catch {}
-
-      const strictTeacherKeys = Array.from(
-        new Set([...TEACHER_PROFILE_KEYS, ...ADMIN_TEACHER_KEYS])
-      );
-
-      for (const store of [localStorage, sessionStorage]) {
-        for (const k of strictTeacherKeys) {
-          try {
-            const raw = store.getItem(k);
-            if (!raw) continue;
-            const parsed = JSON.parse(raw);
-            const entries = Array.isArray(parsed)
-              ? parsed
-              : parsed && typeof parsed === 'object'
-              ? [
-                  parsed,
-                  ...(Array.isArray(parsed.teachers) ? parsed.teachers : []),
-                  ...(Array.isArray(parsed.users)
-                    ? parsed.users.filter(
-                        (u: any) =>
-                          String(u?.role || u?.userType || '').toLowerCase() === 'teacher'
-                      )
-                    : [])
-                ]
-              : [];
-
-            for (const entry of entries) {
-              if (!entry || typeof entry !== 'object') continue;
-              const entryRole = String(entry.role || entry.userType || '').toLowerCase();
-              if (entryRole === 'student') continue;
-
-              const nId = cleanDisplayText(entry.teacherId || entry.id).toLowerCase();
-              const nName = normalizeCompareName(
-                entry.teacherName || entry.name || entry.fullName || entry.username
-              );
-              const nEmail = cleanDisplayText(entry.teacherEmail || entry.email).toLowerCase();
-
-              const isMatch =
-                (cleanId && nId && cleanId === nId) ||
-                (cleanEmail && nEmail && cleanEmail === nEmail) ||
-                (cleanName && nName && cleanName === nName);
-
-              if (isMatch) {
-                try {
-                  const syncedEntry = readTeacherPhotoGlobal(entry);
-                  if (isValidImageSource(syncedEntry)) {
-                    return syncedEntry.trim().replace(/^"+|"+$/g, '');
-                  }
-                } catch {}
-                const foundImg = extractStrictTeacherPhoto(entry);
-                if (foundImg) return foundImg;
-              }
-            }
-          } catch {}
-        }
-      }
-
-      const direct = extractStrictTeacherPhoto(candidateObj);
-      if (direct) return direct;
-
-      return '';
-    },
-    [extractStrictTeacherPhoto, isValidImageSource]
-  );
-
-  const collectAdminAssignedSubjects = useCallback((studentKeys: string[]): string[] => {
-    const collected = new Map<string, string>();
-    const addSub = (raw: unknown) => {
-      const clean = cleanDisplayText(raw);
-      if (!clean || isNoneValue(clean)) return;
-      const key = clean.toLowerCase();
-      if (!collected.has(key)) collected.set(key, clean);
-    };
-
-    for (const store of [localStorage, sessionStorage]) {
-      for (const key of ADMIN_ASSIGNMENT_KEYS) {
-        const list = collectArrayFromStorageKey(store, key);
-        for (const item of list) {
-          if (!item || typeof item !== 'object') continue;
-          if (!matchesStudentItem(item, studentKeys)) continue;
-          extractSubjectsFromSingleSource(item, false).forEach(addSub);
-        }
-      }
-    }
-
-    return Array.from(collected.values());
-  }, []);
-
-  const buildTeachersFromAdminStorage = useCallback(
-    (studentKeys: string[]) => {
-      const teacherMap = new Map<string, RegisteredTeacherInfo>();
-      const adminTeacherRecords: any[] = [];
-      const adminSectionRecords: any[] = [];
-      const adminSubjectRecords: any[] = [];
-      const adminAssignmentRecords: any[] = [];
-
-      for (const store of [localStorage, sessionStorage]) {
-        for (const tKey of [...ADMIN_TEACHER_KEYS, ...TEACHER_PROFILE_KEYS]) {
-          const list = collectArrayFromStorageKey(store, tKey);
-          for (const item of list) {
-            if (!item || typeof item !== 'object') continue;
-            const role = String(item.role || item.userType || '').toLowerCase();
-            if (role && role === 'student') continue;
-            adminTeacherRecords.push(item);
-          }
-        }
-        for (const secKey of ADMIN_SECTION_KEYS) {
-          adminSectionRecords.push(...collectArrayFromStorageKey(store, secKey));
-        }
-        for (const subKey of ADMIN_SUBJECT_KEYS) {
-          adminSubjectRecords.push(...collectArrayFromStorageKey(store, subKey));
-        }
-        for (const assignKey of ADMIN_ASSIGNMENT_KEYS) {
-          adminAssignmentRecords.push(...collectArrayFromStorageKey(store, assignKey));
-        }
-      }
-
-      const matchesExactTeacher = (
-        obj: any,
-        tId?: string,
-        tName?: string,
-        tEmail?: string
-      ) => {
-        if (!obj || typeof obj !== 'object') return false;
-        const cleanId = cleanDisplayText(tId).toLowerCase();
-        const cleanName = normalizeCompareName(tName);
-        const cleanEmail = cleanDisplayText(tEmail).toLowerCase();
-
-        const objIds = [
-          obj.teacherId,
-          obj.assignedTeacherId,
-          obj.createdByTeacherId,
-          obj.teacher?.id
-        ]
-          .map((v) => cleanDisplayText(v).toLowerCase())
-          .filter(Boolean);
-
-        const objEmails = [obj.teacherEmail, obj.teacher?.email]
-          .map((v) => cleanDisplayText(v).toLowerCase())
-          .filter(Boolean);
-
-        const objNames = [
-          obj.teacherName,
-          obj.assignedTeacherName,
-          obj.createdBy,
-          obj.teacher?.name
-        ]
-          .map((v) => normalizeCompareName(v))
-          .filter(Boolean);
-
-        if (cleanId && objIds.includes(cleanId)) return true;
-        if (cleanEmail && objEmails.includes(cleanEmail)) return true;
-        if (cleanName && objNames.includes(cleanName)) return true;
-        return false;
-      };
-
-      const findAdminTeacherRecord = (tId?: string, tName?: string, tEmail?: string) => {
-        const cleanId = cleanDisplayText(tId).toLowerCase();
-        const cleanName = normalizeCompareName(tName);
-        const cleanEmail = cleanDisplayText(tEmail).toLowerCase();
-
-        return adminTeacherRecords.find((t) => {
-          const rId = cleanDisplayText(t.id || t.teacherId).toLowerCase();
-          const rName = normalizeCompareName(t.name || t.fullName || t.username || t.teacherName);
-          const rEmail = cleanDisplayText(t.email || t.teacherEmail).toLowerCase();
-          return (
-            (cleanId && rId && cleanId === rId) ||
-            (cleanEmail && rEmail && cleanEmail === rEmail) ||
-            (cleanName && rName && cleanName === rName)
-          );
-        });
-      };
-
-      const extractSubjectFromAssignmentItem = (assignItem: any): string[] => {
-        if (!assignItem || typeof assignItem !== 'object') return [];
-
-        const rawAssignId = String(assignItem.id || '').toLowerCase();
-        const candidateSubIds = [
-          assignItem.subjectId,
-          assignItem.subId,
-          assignItem.courseId
-        ]
-          .map((v) => cleanDisplayText(v).toLowerCase())
-          .filter(Boolean);
-
-        if (candidateSubIds.length > 0 || rawAssignId) {
-          for (const subRec of adminSubjectRecords) {
-            if (!subRec || typeof subRec !== 'object') continue;
-            const recIds = [subRec.id, subRec.subjectId, subRec.subId]
-              .map((v) => cleanDisplayText(v).toLowerCase())
-              .filter(Boolean);
-
-            const matchedById =
-              recIds.some((id) => candidateSubIds.includes(id)) ||
-              (rawAssignId &&
-                recIds.some((id) => rawAssignId.includes(`_${id}_`) || rawAssignId.includes(id)));
-
-            if (matchedById) {
-              const found = extractSubjectsFromSingleSource(subRec, true);
-              if (found.length > 0) return found;
-            }
-          }
-        }
-
-        const nested = [
-          ...extractSubjectsFromSingleSource(assignItem.subject, true),
-          ...extractSubjectsFromSingleSource(assignItem.course, true),
-          ...extractSubjectsFromSingleSource(assignItem.assignment, false),
-          ...extractSubjectsFromSingleSource(assignItem.data, false)
-        ];
-        if (nested.length > 0) return nested;
-
-        if (candidateSubIds.length === 0) {
-          const direct = extractSubjectsFromSingleSource(assignItem, false);
-          if (direct.length > 0) return direct;
-        }
-
-        const altFields = [
-          assignItem.subName,
-          assignItem.subjectTitle,
-          assignItem.courseTitle,
-          assignItem.className,
-          assignItem.title,
-          assignItem.label
-        ]
-          .map((v) => cleanDisplayText(v))
-          .filter((v) => Boolean(v) && !isNoneValue(v));
-        return altFields.length > 0 ? [altFields[0]] : [];
-      };
-
-      const studentAssignments = adminAssignmentRecords.filter(
-        (item) => item && typeof item === 'object' && matchesStudentItem(item, studentKeys)
-      );
-
-      for (const assignItem of studentAssignments) {
-        const tObj =
-          assignItem.teacher && typeof assignItem.teacher === 'object' ? assignItem.teacher : {};
-
-        const explicitId = cleanDisplayText(
-          assignItem.teacherId || tObj.id || assignItem.assignedTeacherId
-        );
-        const explicitName = resolveCleanTeacherName(
-          {
-            teacherName: assignItem.teacherName || tObj.name,
-            name: assignItem.teacherName || tObj.name
-          },
-          assignItem.teacherName || tObj.name || ''
-        );
-
-        const adminTeacherRec = findAdminTeacherRecord(
-          explicitId,
-          explicitName,
-          resolveTeacherEmail(assignItem, tObj)
-        );
-        const finalId = cleanDisplayText(adminTeacherRec?.id || explicitId);
-        const finalName = resolveCleanTeacherName(adminTeacherRec, explicitName);
-        const finalEmail = resolveTeacherEmail(assignItem, tObj, adminTeacherRec);
-
-        let itemSubjects = extractSubjectFromAssignmentItem(assignItem);
-        const teacherOwnedSubs = adminSubjectRecords.filter((sub) =>
-          matchesExactTeacher(sub, finalId, finalName, finalEmail)
-        );
-        if (itemSubjects.length === 0) {
-          for (const subRec of teacherOwnedSubs) {
-            itemSubjects.push(...extractSubjectsFromSingleSource(subRec, true));
-          }
-        }
-
-        const teacherOwnedSecs = adminSectionRecords.filter(
-          (sec) =>
-            matchesExactTeacher(sec, finalId, finalName, finalEmail) ||
-            (Array.isArray(sec.students) && matchesStudentItem(sec, studentKeys))
-        );
-        const sectionCandidates: any[] = [
-          assignItem,
-          ...teacherOwnedSecs,
-          adminTeacherRec,
-          tObj,
-          ...teacherOwnedSubs,
-          assignItem.subject,
-          assignItem.assignment
-        ];
-
-        const sectionNames: string[] = [];
-        for (const cand of sectionCandidates) {
-          const res = resolveSectionFromSingleSource(cand);
-          if (res.value) {
-            for (const part of res.value.split(',')) {
-              const cleanPart = cleanDisplayText(part);
-              if (
-                cleanPart &&
-                !isNoneValue(cleanPart) &&
-                !sectionNames.some((n) => n.toLowerCase() === cleanPart.toLowerCase())
-              ) {
-                sectionNames.push(cleanPart);
-              }
-            }
-          }
-        }
-        const exactSection = sectionNames.join(', ');
-
-        const exactRoom = resolveRoomName(assignItem, tObj, ...teacherOwnedSecs) || '';
-        const avatar = resolveTeacherPhotoEverywhere(finalId, finalName, finalEmail, {
-          ...adminTeacherRec,
-          ...tObj,
-          ...assignItem
-        });
-
-        upsertTeacherAssignmentEntry(teacherMap, {
-          id: finalId,
-          name: finalName,
-          email: finalEmail,
-          avatar,
-          sectionName: exactSection,
-          subjects: itemSubjects,
-          roomName: exactRoom,
-          replaceSection: false
-        });
-      }
-
-      return Array.from(teacherMap.values());
-    },
-    [resolveTeacherPhotoEverywhere]
-  );
-
-  const syncTeacherAndStudentData = useCallback(async () => {
-    try {
-      const stuPhoto = readStudentPhotoGlobal({ name: studentName } as any);
-      if (isValidImageSource(stuPhoto)) {
-        setCurrentPhotoUrl((prev) => prev || stuPhoto);
-        setNewPhotoUrl((prev) => prev || stuPhoto);
-      }
-    } catch {}
-
-    const studentKeys = getStudentIdentityKeys(studentName);
-    setAdminAssignedSubjects(collectAdminAssignedSubjects(studentKeys));
-
-    for (const store of [localStorage, sessionStorage]) {
-      for (const sKey of [...STUDENT_LIST_KEYS, ...EXTRA_STUDENT_KEYS]) {
-        if (ADMIN_ASSIGNMENT_KEYS.includes(sKey)) continue;
-        const list = collectArrayFromStorageKey(store, sKey);
-        const stMatch = list.find((item: any) =>
-          item && typeof item === 'object' ? matchesStudentItem(item, studentKeys) : false
-        );
-        if (stMatch) {
-          const stPhoto = extractPhoto(stMatch);
-          if (stPhoto) {
-            setCurrentPhotoUrl((prev) => prev || stPhoto);
-            setNewPhotoUrl((prev) => prev || stPhoto);
-            break;
-          }
-        }
-      }
-    }
-
-    const adminTeachers = buildTeachersFromAdminStorage(studentKeys);
-    const mergedMap = new Map<string, RegisteredTeacherInfo>();
-    for (const t of adminTeachers) {
-      upsertTeacherAssignmentEntry(mergedMap, { ...t, replaceSection: false });
-    }
-
-    const token = getAuthToken();
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {})
-    };
-
-    if (token) {
-      for (const endpoint of TEACHER_API_ENDPOINTS) {
-        try {
-          const res = await fetch(endpoint, { headers });
-          if (!res.ok) continue;
-          const data = await res.json();
-
-          const userSectionName =
-            resolveSectionFromSingleSource(data?.user).value ||
-            resolveSectionFromSingleSource(data?.section).value ||
-            resolveSectionFromSingleSource(data).value;
-
-          const userSubjectList = [
-            ...extractSubjectsFromSingleSource(data?.user, false),
-            ...extractSubjectsFromSingleSource(data?.subject, true),
-            ...extractSubjectsFromSingleSource(data?.section?.subject, true)
-          ].filter((v) => v && !isNoneValue(v));
-
-          if (userSubjectList.length > 0) {
-            setAdminAssignedSubjects((prev) =>
-              Array.from(new Set([...prev, ...userSubjectList]))
-            );
-          }
-
-          if (isValidImageSource(data?.user?.photoUrl)) {
-            setCurrentPhotoUrl((prev) => prev || data.user.photoUrl);
-            setNewPhotoUrl((prev) => prev || data.user.photoUrl);
-          }
-
-          const listFromApi: any[] = [];
-          if (Array.isArray(data?.teachers)) listFromApi.push(...data.teachers);
-          if (Array.isArray(data?.assignedTeachers)) listFromApi.push(...data.assignedTeachers);
-          if (data?.teacher && typeof data.teacher === 'object') listFromApi.push(data.teacher);
-          if (data?.section?.teacher && typeof data.section.teacher === 'object') {
-            listFromApi.push({
-              ...data.section.teacher,
-              sectionName: data.section.name,
-              subjectName: data.section.subject?.name || data.subject?.name || '',
-              roomName: data.section.room || ''
-            });
-          }
-
-          for (const tObj of listFromApi) {
-            const apiTId = cleanDisplayText(tObj.id || tObj.teacherId);
-            const apiTName = resolveCleanTeacherName(tObj, '');
-            const apiTEmail = resolveTeacherEmail(tObj);
-            if (!apiTId && !apiTName && !apiTEmail) continue;
-
-            const existingEntry = mergedMap.get(
-              getTeacherDedupeKey({ id: apiTId, name: apiTName, email: apiTEmail })
-            );
-            const apiPhoto =
-              resolveTeacherPhotoEverywhere(apiTId, apiTName, apiTEmail, tObj) ||
-              existingEntry?.avatar ||
-              '';
-
-            const extractedSubs = extractSubjectsFromSingleSource(tObj, false);
-            const apiSubList = Array.from(
-              new Set([
-                ...(existingEntry?.subjects || []),
-                ...extractedSubs,
-                ...userSubjectList
-              ])
-            );
-
-            const apiSecCheck = resolveSectionFromSingleSource(tObj);
-            const apiSection =
-              (apiSecCheck.value && !isNoneValue(apiSecCheck.value) ? apiSecCheck.value : '') ||
-              (userSectionName && !isNoneValue(userSectionName) ? userSectionName : '') ||
-              existingEntry?.sectionName ||
-              '';
-
-            const apiRoom =
-              resolveRoomName(tObj, data?.section) || existingEntry?.roomName || '';
-
-            upsertTeacherAssignmentEntry(mergedMap, {
-              id: apiTId || existingEntry?.id || '',
-              name: apiTName || existingEntry?.name || '',
-              email: apiTEmail || existingEntry?.email || '',
-              avatar: apiPhoto,
-              sectionName: apiSection,
-              subjects: apiSubList,
-              roomName: apiRoom,
-              replaceSection: false
-            });
-          }
-
-          if (listFromApi.length > 0) break;
-        } catch {}
-      }
-    }
-
-    try {
-      const pubRes = await fetch('/api/state/public');
-      if (pubRes.ok) {
-        const pubData = await pubRes.json();
-        const pubStudents = Array.isArray(pubData?.students) ? pubData.students : [];
-        const pubSections = Array.isArray(pubData?.sections) ? pubData.sections : [];
-
-        const matchedPubStudent = pubStudents.find((st: any) =>
-          matchesStudentItem(st, studentKeys)
-        );
-
-        if (matchedPubStudent) {
-          const pubSec =
-            resolveSectionFromSingleSource(matchedPubStudent).value ||
-            resolveSectionFromSingleSource(matchedPubStudent?.section).value;
-
-          const pubSubs = [
-            ...extractSubjectsFromSingleSource(matchedPubStudent, false),
-            ...extractSubjectsFromSingleSource(matchedPubStudent?.subject, true),
-            ...extractSubjectsFromSingleSource(matchedPubStudent?.section?.subject, true)
-          ].filter((v) => v && !isNoneValue(v));
-
-          if (pubSubs.length > 0) {
-            setAdminAssignedSubjects((prev) =>
-              Array.from(new Set([...prev, ...pubSubs]))
-            );
-          }
-
-          const pubTeacherObj =
-            matchedPubStudent.teacher ||
-            matchedPubStudent.section?.teacher ||
-            matchedPubStudent.subject?.teacher ||
-            null;
-
-          if (pubTeacherObj) {
-            const pId = cleanDisplayText(pubTeacherObj.id);
-            const pName = resolveCleanTeacherName(pubTeacherObj, '');
-            const pEmail = resolveTeacherEmail(pubTeacherObj);
-            const existingEntry = mergedMap.get(
-              getTeacherDedupeKey({ id: pId, name: pName, email: pEmail })
-            );
-
-            const linkedSection =
-              matchedPubStudent.section ||
-              pubSections.find(
-                (sec: any) =>
-                  (matchedPubStudent.sectionId && sec.id === matchedPubStudent.sectionId) ||
-                  (Array.isArray(sec.students) && matchesStudentItem(sec, studentKeys))
-              ) ||
-              pubSections.find(
-                (sec: any) =>
-                  (pId && sec.teacherId && String(sec.teacherId) === pId) ||
-                  (pName &&
-                    sec.teacher?.name &&
-                    normalizeCompareName(sec.teacher.name) === normalizeCompareName(pName))
-              );
-
-            const resolvedSecName =
-              (pubSec && !isNoneValue(pubSec) ? pubSec : '') ||
-              (linkedSection?.name && !isNoneValue(linkedSection.name)
-                ? cleanDisplayText(linkedSection.name)
-                : '') ||
-              existingEntry?.sectionName ||
-              '';
-
-            upsertTeacherAssignmentEntry(mergedMap, {
-              id: pId || existingEntry?.id || '',
-              name: pName || existingEntry?.name || '',
-              email: pEmail || existingEntry?.email || '',
-              avatar:
-                resolveTeacherPhotoEverywhere(pId, pName, pEmail, pubTeacherObj) ||
-                existingEntry?.avatar ||
-                '',
-              sectionName: resolvedSecName,
-              subjects: Array.from(
-                new Set([...(existingEntry?.subjects || []), ...pubSubs])
-              ),
-              roomName:
-                resolveRoomName(matchedPubStudent, linkedSection) ||
-                existingEntry?.roomName ||
-                '',
-              replaceSection: false
-            });
-          }
-        }
-      }
-    } catch {}
-
-    const finalTeachers = Array.from(mergedMap.values());
-
-    setAssignedTeachers((prev) => {
-      const prevOrder = new Map(prev.map((item, idx) => [getTeacherDedupeKey(item), idx]));
-      return [...finalTeachers].sort((a, b) => {
-        const idxA = prevOrder.get(getTeacherDedupeKey(a));
-        const idxB = prevOrder.get(getTeacherDedupeKey(b));
-        if (idxA !== undefined && idxB !== undefined) return idxA - idxB;
-        if (idxA !== undefined) return -1;
-        if (idxB !== undefined) return 1;
-        return 0;
-      });
-    });
-  }, [
-    studentName,
-    extractPhoto,
-    isValidImageSource,
-    collectAdminAssignedSubjects,
-    buildTeachersFromAdminStorage,
-    resolveTeacherPhotoEverywhere
-  ]);
-
-  const syncCalendarNotes = useCallback(async () => {
-    purgeExpiredNotesFromStorage();
-    const notesMap = new Map<string, TeacherCalendarNote>();
-    const studentKeys = getStudentIdentityKeys(studentName);
-
-    const addNoteItem = (item: any, fallbackIdx: number) => {
-      if (!item || typeof item !== 'object') return;
-      const scheduleVal = cleanDisplayText(item.scheduleDate || item.scheduledDate).slice(0, 10);
-      const dateVal = cleanDisplayText(scheduleVal || item.date || item.noteDate).slice(0, 10);
-      const noteText = cleanDisplayText(
-        item.note || item.message || item.remarks || item.description || item.title
-      );
-      if (!dateVal || !noteText) return;
-
-      if (
-        (item.studentName || item.studentId) &&
-        !matchesStudentItem(item, studentKeys)
-      ) {
-        return;
-      }
-
-      const createdAtVal = cleanDisplayText(item.createdAt) || new Date().toISOString();
-      const isAdv = Boolean(
-        item.isAdvance ||
-          item.advance ||
-          (scheduleVal && scheduleVal !== createdAtVal.slice(0, 10))
-      );
-
-      const id =
-        cleanDisplayText(item.id) ||
-        `${dateVal}::${normalizeCompareName(noteText)}::${fallbackIdx}`;
-
-      const candidate: TeacherCalendarNote = {
-        id,
-        date: dateVal,
-        scheduleDate: scheduleVal || dateVal,
-        isAdvance: isAdv,
-        note: noteText,
-        teacherId: cleanDisplayText(item.teacherId),
-        teacherName: resolveCleanTeacherName(item, item.teacherName || 'Teacher'),
-        subject: resolveSubjectValue(item, false),
-        sectionName: resolveSectionFromSingleSource(item).value,
-        createdAt: createdAtVal
-      };
-
-      if (isNoteStillValid(candidate)) {
-        notesMap.set(id, candidate);
-      }
-    };
-
-    for (const store of [localStorage, sessionStorage]) {
-      for (const key of CALENDAR_NOTE_STORAGE_KEYS) {
-        const list = collectArrayFromStorageKey(store, key);
-        list.forEach((item, idx) => addNoteItem(item, idx));
-      }
-      for (const secKey of ADMIN_SECTION_KEYS) {
-        const secs = collectArrayFromStorageKey(store, secKey);
-        secs.forEach((sec: any) => {
-          if (Array.isArray(sec?.schedules)) {
-            sec.schedules.forEach((sch: any, sIdx: number) => {
-              if (sch?.note || sch?.remarks) {
-                addNoteItem(
-                  {
-                    ...sch,
-                    sectionName: sec.name,
-                    subject: sec.subject,
-                    teacherName: sec.teacherName,
-                    teacherId: sec.teacherId
-                  },
-                  sIdx
-                );
-              }
-            });
-          }
-        });
-      }
-    }
-
-    try {
-      const token = getAuthToken();
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        ...(token ? { Authorization: `Bearer ${token}` } : {})
-      };
-      for (const ep of ['/api/student/calendar-notes', '/api/calendar-notes']) {
-        const res = await fetch(ep, { headers });
-        if (!res.ok) continue;
-        const data = await res.json();
-        const list = Array.isArray(data)
-          ? data
-          : Array.isArray(data?.notes)
-          ? data.notes
-          : [];
-        list.forEach((item: any, idx: number) => addNoteItem(item, idx));
-        break;
-      }
-    } catch {}
-
-    const sortedNotes = Array.from(notesMap.values()).sort((a, b) =>
-      b.date.localeCompare(a.date)
-    );
-    setCalendarNotes(sortedNotes);
-  }, [studentName]);
-
-  useEffect(() => {
-    syncTeacherAndStudentData();
-    syncCalendarNotes();
-    const handleSync = () => {
-      syncTeacherAndStudentData();
-      syncCalendarNotes();
-    };
-    window.addEventListener('storage', handleSync);
-    window.addEventListener('adminDataUpdated', handleSync);
-    window.addEventListener('teacher-profile-updated', handleSync);
-    window.addEventListener('student-profile-updated', handleSync);
-    window.addEventListener('admin-student-assigned', handleSync);
-    window.addEventListener('teacher-calendar-note-added', handleSync);
-    window.addEventListener('focus', handleSync);
-    return () => {
-      window.removeEventListener('storage', handleSync);
-      window.removeEventListener('adminDataUpdated', handleSync);
-      window.removeEventListener('teacher-profile-updated', handleSync);
-      window.removeEventListener('student-profile-updated', handleSync);
-      window.removeEventListener('admin-student-assigned', handleSync);
-      window.removeEventListener('teacher-calendar-note-added', handleSync);
-      window.removeEventListener('focus', handleSync);
-    };
-  }, [syncTeacherAndStudentData, syncCalendarNotes]);
-
-  const secureApiFetch = async (endpoint: string, options: RequestInit = {}) => {
-    const token = getAuthToken();
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      ...(options.headers as Record<string, string>)
-    };
-    if (token) {
-      headers['Authorization'] = `Bearer ${token}`;
-    }
-
-    const response = await fetch(endpoint, {
-      ...options,
-      headers
-    });
-    const data = await response.json();
-    return { ok: response.ok, data };
-  };
-
-  const readLocalAttendanceRecords = useCallback((): AttendanceRecord[] => {
-    const merged = new Map<string, AttendanceRecord>();
-    const studentKeys = getStudentIdentityKeys(studentName);
-
-    for (const store of [localStorage, sessionStorage]) {
-      for (const key of ATTENDANCE_STORAGE_KEYS) {
-        const list = collectArrayFromStorageKey(store, key);
-        list.forEach((rec: any, idx: number) => {
-          if (!rec || typeof rec !== 'object' || !rec.date) return;
-          if (
-            (rec.studentName || rec.studentId || rec.username) &&
-            studentKeys.length > 0 &&
-            !matchesStudentItem(rec, studentKeys)
-          ) {
-            return;
-          }
-          const uniqueKey = String(
-            rec.id || `${rec.date}-${rec.time || ''}-${rec.type || 'In'}-${idx}`
-          );
-          if (!merged.has(uniqueKey)) {
-            merged.set(uniqueKey, rec as AttendanceRecord);
-          }
-        });
-      }
-    }
-    return Array.from(merged.values());
-  }, [studentName]);
 
   const applyMergedRecordsWithPopup = useCallback((nextRecords: AttendanceRecord[]) => {
     const sorted = [...nextRecords].sort((a, b) => {
@@ -1784,87 +263,62 @@ export default function StudentAttendanceHistory({
     setRecords(sorted);
   }, []);
 
-  const fetchHistory = useCallback(async () => {
-    setError('');
-    await syncTeacherAndStudentData();
-    await syncCalendarNotes();
-    const token = getAuthToken();
-    const localSaved = readLocalAttendanceRecords();
-
-    const mergeApiAndLocal = (apiList: AttendanceRecord[]): AttendanceRecord[] => {
-      const combined = new Map<string, AttendanceRecord>();
-      [...apiList, ...localSaved].forEach((rec, idx) => {
-        if (!rec || !rec.date) return;
-        const key = String(
-          rec.id || `${rec.date}-${rec.time || ''}-${rec.type || 'In'}-${idx}`
-        );
-        if (!combined.has(key)) {
-          combined.set(key, rec);
-        }
-      });
-      return Array.from(combined.values());
-    };
-
-    if (!token) {
-      applyMergedRecordsWithPopup(localSaved);
-      setLoading(false);
+  // Everything on this screen comes from the server
+  const fetchHistory = async () => {
+    const [me, history] = await Promise.all([
+      apiFetch('/api/auth/me'),
+      apiFetch('/api/student/records')
+    ]);
+    setLoading(false);
+    if (!me.ok || !history.ok || !history.data?.success) {
+      setError(
+        (me.ok ? history.data?.error : me.data?.error) || 'Could not load your attendance.'
+      );
       return;
     }
+    setError('');
+    setCurrentPhotoUrl(cleanPhotoUrl(history.data.studentPhotoUrl));
+    setAssignedTeachers(
+      me.data.assignedTeachers.map((t: any) => ({
+        id: t.id,
+        name: t.name,
+        email: t.email,
+        avatar: cleanPhotoUrl(t.photoUrl),
+        sectionName: t.sectionName,
+        subjectName: t.subjectName,
+        roomName: t.roomName
+      }))
+    );
+    setCalendarNotes(
+      [...history.data.notes].sort((a: TeacherCalendarNote, b: TeacherCalendarNote) =>
+        b.date.localeCompare(a.date)
+      )
+    );
+    applyMergedRecordsWithPopup(history.data.records);
+  };
 
-    try {
-      const { ok, data } = await secureApiFetch('/api/student/records');
-      if (ok && data?.success) {
-        const list: AttendanceRecord[] = Array.isArray(data.records) ? data.records : [];
-        applyMergedRecordsWithPopup(mergeApiAndLocal(list));
+  useServerRefresh(fetchHistory);
 
-        if (isValidImageSource(data?.studentPhotoUrl)) {
-          setCurrentPhotoUrl((prev) => prev || data.studentPhotoUrl);
-          setNewPhotoUrl((prev) => prev || data.studentPhotoUrl);
-        }
-      } else {
-        applyMergedRecordsWithPopup(localSaved);
-      }
-    } catch {
-      applyMergedRecordsWithPopup(localSaved);
-    } finally {
-      setLoading(false);
-    }
-  }, [
-    syncTeacherAndStudentData,
-    syncCalendarNotes,
-    readLocalAttendanceRecords,
-    applyMergedRecordsWithPopup,
-    isValidImageSource
-  ]);
-
-  useEffect(() => {
-    fetchHistory();
-    const handleAttendanceEvent = (e: any) => {
-      if (e?.detail && e.detail.date) {
-        setAttendancePopup(e.detail as AttendanceRecord);
-        setShowLogsDetails(true);
-      }
-      fetchHistory();
-    };
-    window.addEventListener('attendance-recorded', handleAttendanceEvent);
-    window.addEventListener('attendance-updated', handleAttendanceEvent);
-    const interval = setInterval(fetchHistory, 3500);
-    return () => {
-      window.removeEventListener('attendance-recorded', handleAttendanceEvent);
-      window.removeEventListener('attendance-updated', handleAttendanceEvent);
-      clearInterval(interval);
-    };
-  }, [fetchHistory]);
+  const subjectOptions = useMemo(
+    () => [...new Set(allRecords.map((r) => r.subject || ''))].filter(Boolean).sort(),
+    [allRecords]
+  );
+  const records = useMemo(
+    () => allRecords.filter((r) => subjectFilter === 'ALL' || r.subject === subjectFilter),
+    [allRecords, subjectFilter]
+  );
 
   const recordsByDate = useMemo(() => {
-    const map: Record<string, AttendanceRecord> = {};
-    records.forEach((r) => {
-      if (r?.date) {
-        map[r.date] = r;
-      }
-    });
+    const map: Record<string, AttendanceRecord[]> = {};
+    records.forEach((r) => (map[r.date] ||= []).push(r));
     return map;
   }, [records]);
+
+  // The Time In decides, not the Time Out
+  const dayStatus = (dateStr: string) =>
+    WORST_FIRST.find((status) =>
+      recordsByDate[dateStr]?.some((r) => r.type === 'In' && r.status === status)
+    );
 
   const notesByDate = useMemo(() => {
     const map: Record<string, TeacherCalendarNote[]> = {};
@@ -1879,6 +333,7 @@ export default function StudentAttendanceHistory({
   const statusCounts = useMemo(() => {
     return records.reduce(
       (acc, item) => {
+        if (item.type === 'Out') return acc; // one count per attendance, not per scan
         if (item.status === 'Present') acc.present += 1;
         else if (item.status === 'Late') acc.late += 1;
         else if (item.status === 'Absent') acc.absent += 1;
@@ -1934,7 +389,7 @@ export default function StudentAttendanceHistory({
     return list;
   }, [calYear, calMonth, calStartWeekday, calDaysInMonth]);
 
-  const selectedDayRecord = selectedDateStr ? recordsByDate[selectedDateStr] : null;
+  const selectedDayRecords = (selectedDateStr && recordsByDate[selectedDateStr]) || [];
   const selectedDayNotes = selectedDateStr ? notesByDate[selectedDateStr] || [] : [];
 
   const getStatusBadgeClasses = (status?: AttendanceStatusType) => {
@@ -1942,6 +397,7 @@ export default function StudentAttendanceHistory({
       case 'Present':
         return 'bg-emerald-500/15 text-emerald-500 border-emerald-500/40';
       case 'Late':
+      case 'Pending Approval':
         return 'bg-amber-500/15 text-amber-500 border-amber-500/40';
       case 'Absent':
         return 'bg-rose-500/15 text-rose-500 border-rose-500/40';
@@ -2005,8 +461,7 @@ export default function StudentAttendanceHistory({
           );
           return;
         }
-        const compressedUrl = await compressStudentPhotoDataUrl(resultString);
-        setNewPhotoUrl(compressedUrl);
+        setNewPhotoUrl(await compressImageFile(file, 320, 0.8));
       };
       reader.readAsDataURL(file);
     }
@@ -2014,210 +469,85 @@ export default function StudentAttendanceHistory({
 
   const handleSaveSecurityAndProfile = async (e: React.FormEvent) => {
     e.preventDefault();
-    setSuccessMsg('');
     setModalError('');
+    setSuccessMsg('');
 
-    const trimmedPass = newPassword.trim();
-    if (trimmedPass !== '') {
-      if (trimmedPass.length < 4) {
-        setModalError('Password must be at least 4 characters.');
-        return;
-      }
-      if (trimmedPass !== confirmPassword.trim()) {
-        setModalError('Passwords do not match.');
-        return;
-      }
+    const password = newPassword.trim();
+    if (!newPhotoUrl && !password) {
+      setModalError('Choose a photo or enter a new password.');
+      return;
     }
-
-    const finalPhoto = isValidImageSource(newPhotoUrl) ? newPhotoUrl.trim() : currentPhotoUrl;
-    if (!finalPhoto && !trimmedPass) {
-      setModalError('Please upload a profile photo or enter a new password.');
+    if (password && password.length < 6) {
+      setModalError('New password must be at least 6 characters.');
+      return;
+    }
+    if (password && password !== confirmPassword.trim()) {
+      setModalError('Passwords do not match.');
       return;
     }
 
-    const primaryTeacher = assignedTeachers[0];
-
     setIsSavingSecurity(true);
-    try {
-      const payload: any = {
-        studentName,
-        name: studentName,
-        ...(finalPhoto ? { photoUrl: finalPhoto, avatar: finalPhoto, isVerified: true } : {}),
-        ...(trimmedPass
-          ? {
-              password: trimmedPass,
-              newPassword: trimmedPass
-            }
-          : {})
-      };
-
-      const commitLocalAndBroadcast = (statusLabel: string) => {
-        persistStudentProfileAndBroadcast({
-          studentName,
-          photoUrl: finalPhoto || undefined,
-          newPassword: trimmedPass || undefined,
-          assignedTeacherId: primaryTeacher?.id || undefined,
-          assignedTeacherName: primaryTeacher?.name || undefined,
-          sectionName: primaryTeacher?.sectionName || undefined,
-          subjectName: primaryTeacher?.subjectName || undefined,
-          roomName: primaryTeacher?.roomName || undefined
-        });
-        if (finalPhoto) {
-          setCurrentPhotoUrl(finalPhoto);
-          setNewPhotoUrl(finalPhoto);
-        }
+    const saved: string[] = [];
+    const problems: string[] = [];
+    if (password) {
+      const { ok, data } = await apiFetch('/api/auth/change-password', {
+        method: 'POST',
+        body: JSON.stringify({ currentPassword: currentPassword.trim(), newPassword: password })
+      });
+      if (ok && data?.success) {
+        saved.push('Password changed.');
+        setCurrentPassword('');
         setNewPassword('');
         setConfirmPassword('');
-        setShowPassword(false);
-        setSuccessMsg(statusLabel);
-        setTimeout(() => {
-          setIsSecurityOpen(false);
-          setSuccessMsg('');
-        }, 1200);
-      };
-
-      const token = getAuthToken();
-      if (!token) {
-        commitLocalAndBroadcast(
-          'Profile & password updated! You can now log in with your new password.'
-        );
-        return;
+      } else {
+        problems.push(data?.error || 'The password was not changed.');
       }
-
-      const updateEndpoints = [
-        { url: '/api/student/me', method: 'PUT' },
-        { url: '/api/student/profile', method: 'PUT' },
-        { url: '/api/student/change-password', method: 'POST' },
-        { url: '/api/auth/change-password', method: 'POST' }
-      ];
-
-      for (const ep of updateEndpoints) {
-        try {
-          const { ok, data } = await secureApiFetch(ep.url, {
-            method: ep.method,
-            body: JSON.stringify(payload)
-          });
-          if (ok && (data?.success || data?.user || data?.student)) {
-            commitLocalAndBroadcast('Profile & password updated across the system!');
-            return;
-          }
-        } catch {}
-      }
-
-      commitLocalAndBroadcast('Profile & password saved locally and synced!');
-    } catch (err) {
-      console.error(err);
-      setModalError('Unable to save profile changes.');
-    } finally {
-      setIsSavingSecurity(false);
     }
+    if (newPhotoUrl) {
+      const { ok, data } = await apiFetch('/api/student/profile', {
+        method: 'PUT',
+        body: JSON.stringify({ photoUrl: newPhotoUrl })
+      });
+      if (ok && data?.success) {
+        saved.push('Photo updated.');
+        setCurrentPhotoUrl(cleanPhotoUrl(data.photoUrl));
+        setNewPhotoUrl('');
+      } else {
+        problems.push(data?.error || 'The photo was not saved.');
+      }
+    }
+    setIsSavingSecurity(false);
+    setSuccessMsg(saved.join(' '));
+    setModalError(problems.join(' '));
   };
 
   const hasAssignedTeachers = assignedTeachers.length > 0;
-  const cleanAssignedSubjects = useMemo(
-    () =>
-      Array.from(
-        new Set(
-          adminAssignedSubjects
-            .map((s) => cleanDisplayText(s))
-            .filter((s) => Boolean(s) && !isNoneValue(s))
-        )
-      ),
-    [adminAssignedSubjects]
-  );
-  const adminAssignedSubjectText =
-    cleanAssignedSubjects.length > 0 ? cleanAssignedSubjects.join(', ') : 'None';
-  const fallbackTeacherName =
-    assignedTeachers
-      .map((t) => cleanDisplayText(t.name))
-      .filter(Boolean)
-      .join(', ') || 'None';
 
-  const resolveRecordSection = useCallback(
-    (rec: AttendanceRecord): string => {
-      const recSec = cleanDisplayText(rec.sectionName);
-      if (recSec && !isNoneValue(recSec)) {
-        return recSec;
-      }
-      const recTeacherId = cleanDisplayText(rec.teacherId).toLowerCase();
-      const recTeacherName = normalizeCompareName(rec.teacherName);
-      if (recTeacherId || recTeacherName) {
-        const matchedTeacher = assignedTeachers.find((t) => {
-          const tId = cleanDisplayText(t.id).toLowerCase();
-          const tName = normalizeCompareName(t.name);
-          return (
-            (recTeacherId && tId && recTeacherId === tId) ||
-            (recTeacherName && tName && recTeacherName === tName)
-          );
-        });
-        const mSec = cleanDisplayText(matchedTeacher?.sectionName);
-        if (mSec && !isNoneValue(mSec)) {
-          return mSec;
-        }
-      }
-      const firstTeacherSec = cleanDisplayText(assignedTeachers[0]?.sectionName);
-      if (firstTeacherSec && !isNoneValue(firstTeacherSec)) {
-        return firstTeacherSec;
-      }
-      return 'None';
-    },
-    [assignedTeachers]
-  );
-
+  // One row for each class and day, with its Time In and Time Out
   const printableRows = useMemo<PrintableLogRow[]>(() => {
-    const grouped = new Map<string, PrintableLogRow>();
-
-    records.forEach((rec, index) => {
-      if (!rec || rec.status === 'No Class') return;
-
-      const dateVal = String(rec.date || '--').trim();
-      const subjectVal = cleanDisplayText(rec.subject) || adminAssignedSubjectText;
-      const sectionVal = resolveRecordSection(rec);
-      const teacherVal =
-        resolveCleanTeacherName(rec, rec.teacherName) || fallbackTeacherName;
-
-      const groupKey = `${dateVal}::${normalizeCompareName(subjectVal)}::${normalizeCompareName(
-        sectionVal
-      )}::${normalizeCompareName(teacherVal)}::${index}`;
-      const matchKey = `${dateVal}::${normalizeCompareName(subjectVal)}::${normalizeCompareName(
-        sectionVal
-      )}::${normalizeCompareName(teacherVal)}`;
-
-      const existing = grouped.get(matchKey);
-      const rawTime = String(rec.time || '').trim();
-      const explicitIn = String(rec.timeIn || '').trim();
-      const explicitOut = String(rec.timeOut || '').trim();
-
-      let nextTimeIn = existing?.timeIn || explicitIn || '--';
-      let nextTimeOut = existing?.timeOut || explicitOut || '--';
-
-      if (rec.type === 'Out' || rec.status === 'Time Out') {
-        nextTimeOut = explicitOut || rawTime || nextTimeOut;
-        if (explicitIn) nextTimeIn = explicitIn;
+    const rows = new Map<string, PrintableLogRow>();
+    records.forEach((rec) => {
+      const key = `${rec.date}::${rec.classId || `${rec.subject}::${rec.teacherName}`}`;
+      const row = rows.get(key) || {
+        key,
+        teacher: rec.teacherName || '--',
+        subject: rec.subject || '--',
+        section: rec.sectionName || '--',
+        date: rec.date,
+        timeIn: '--',
+        timeOut: '--',
+        status: rec.status
+      };
+      if (rec.type === 'Out') {
+        row.timeOut = rec.time || '--';
       } else {
-        nextTimeIn = explicitIn || rawTime || nextTimeIn;
-        if (explicitOut) nextTimeOut = explicitOut;
+        row.timeIn = rec.time || '--';
+        row.status = rec.status;
       }
-
-      const resolvedStatus =
-        rec.status === 'Time Out' && existing?.status && existing.status !== 'Time Out'
-          ? existing.status
-          : rec.status || 'Present';
-
-      grouped.set(matchKey, {
-        key: existing?.key || groupKey,
-        teacher: teacherVal,
-        subject: subjectVal,
-        section: sectionVal,
-        date: dateVal,
-        timeIn: nextTimeIn || '--',
-        timeOut: nextTimeOut || '--',
-        status: resolvedStatus
-      });
+      rows.set(key, row);
     });
-
-    return Array.from(grouped.values());
-  }, [records, adminAssignedSubjectText, resolveRecordSection, fallbackTeacherName]);
+    return Array.from(rows.values());
+  }, [records]);
 
   const availablePrintMonths = useMemo(() => {
     const monthSet = new Set<string>();
@@ -2435,7 +765,18 @@ export default function StudentAttendanceHistory({
           <div className="flex items-center gap-2.5 w-full sm:w-auto justify-end flex-wrap">
             <button
               type="button"
+              onClick={() => setIsQrOpen(true)}
+              className="flex items-center gap-1.5 bg-indigo-600 hover:bg-indigo-500 text-white px-4 py-2.5 rounded-2xl text-xs font-bold transition shadow-xs cursor-pointer"
+            >
+              <QrCode size={14} />
+              <span>My Check-in QR</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => {
+                setNewPhotoUrl('');
+                setCurrentPassword('');
                 setNewPassword('');
                 setConfirmPassword('');
                 setShowPassword(false);
@@ -2488,24 +829,11 @@ export default function StudentAttendanceHistory({
           {hasAssignedTeachers && showTeacherDetails && (
             <div className="space-y-3">
               {assignedTeachers.map((teacher, index) => {
-                const cleanSubList = (teacher.subjects || [])
-                  .map((s) => cleanDisplayText(s))
-                  .filter((s) => Boolean(s) && !isNoneValue(s));
-                const singleSub = cleanDisplayText(teacher.subjectName);
-                const displaySubject =
-                  cleanSubList.length > 0
-                    ? cleanSubList.join(', ')
-                    : singleSub && !isNoneValue(singleSub)
-                    ? singleSub
-                    : 'None';
-
-                const cleanSec = cleanDisplayText(teacher.sectionName);
-                const displaySection = cleanSec && !isNoneValue(cleanSec) ? cleanSec : 'None';
+                const displaySubject = teacher.subjectName || 'None';
+                const displaySection = teacher.sectionName || 'None';
 
                 const safeTeacherAvatar =
-                  isValidImageSource(teacher.avatar) && teacher.avatar !== currentPhotoUrl
-                    ? teacher.avatar
-                    : '';
+                  teacher.avatar;
 
                 const teacherNotes = calendarNotes.filter((n) => {
                   const nId = cleanDisplayText(n.teacherId).toLowerCase();
@@ -2516,12 +844,12 @@ export default function StudentAttendanceHistory({
                 });
 
                 const unreadTeacherNotes = teacherNotes.filter(
-                  (n) => !openedNoteIds.includes(String(n.id))
+                  (n) => !openedNoteIds.includes(noteKey(n))
                 );
 
                 return (
                   <div
-                    key={getTeacherDedupeKey(teacher) || `${teacher.name}-${index}`}
+                    key={teacher.id || index}
                     className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-gray-50 dark:bg-gray-800/60 border border-gray-200 dark:border-gray-700 rounded-2xl p-4"
                   >
                     <div className="flex items-center gap-4 min-w-0">
@@ -2596,6 +924,21 @@ export default function StudentAttendanceHistory({
             </div>
 
             <div className="flex items-center gap-2 flex-wrap">
+              {subjectOptions.length > 1 && (
+                <select
+                  value={subjectFilter}
+                  onChange={(e) => setSubjectFilter(e.target.value)}
+                  aria-label="Subject"
+                  className="bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-2xl px-3 py-2 text-xs font-bold text-gray-900 dark:text-white cursor-pointer"
+                >
+                  <option value="ALL">All subjects</option>
+                  {subjectOptions.map((subject) => (
+                    <option key={subject} value={subject}>
+                      {subject}
+                    </option>
+                  ))}
+                </select>
+              )}
               {showCalendarDetails && (
                 <div className="flex items-center gap-1.5 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-2xl px-2.5 py-1.5">
                   <button
@@ -2736,7 +1079,7 @@ export default function StudentAttendanceHistory({
                       />
                     );
                   }
-                  const rec = recordsByDate[cell.dateStr];
+                  const status = dayStatus(cell.dateStr);
                   const dayNotes = notesByDate[cell.dateStr] || [];
                   const isSelected = selectedDateStr === cell.dateStr;
                   const isToday = cell.dateStr === todayDateStr;
@@ -2747,7 +1090,7 @@ export default function StudentAttendanceHistory({
                       type="button"
                       onClick={() => handleSelectCalendarDate(cell.dateStr!)}
                       className={`h-16 rounded-2xl border p-2 flex flex-col justify-between text-left transition cursor-pointer ${getStatusBadgeClasses(
-                        rec?.status
+                        status
                       )} ${
                         isSelected
                           ? 'ring-2 ring-indigo-500'
@@ -2778,8 +1121,8 @@ export default function StudentAttendanceHistory({
                       </div>
 
                       <span className="text-[10px] font-bold truncate w-full">
-                        {rec?.status
-                          ? rec.status
+                        {status
+                          ? status
                           : dayNotes.length > 0
                           ? dayNotes[0].note
                           : '--'}
@@ -2804,14 +1147,19 @@ export default function StudentAttendanceHistory({
                     </button>
                   </div>
 
-                  {selectedDayRecord ? (
-                    <p className="text-xs text-gray-200">
-                      Status: <strong>{selectedDayRecord.status}</strong> • Time:{' '}
-                      <strong>
-                        {selectedDayRecord.timeIn || selectedDayRecord.time || '--'}
-                      </strong>
+                  {selectedDayRecords.map((rec) => (
+                    <p key={rec.id} className="text-xs text-gray-700 dark:text-gray-200">
+                      <strong>{rec.subject || 'No subject'}</strong> • Time {rec.type}:{' '}
+                      <strong>{rec.time || '--'}</strong>
+                      {rec.type === 'In' && (
+                        <>
+                          {' '}
+                          • <strong>{rec.status}</strong>
+                        </>
+                      )}
                     </p>
-                  ) : (
+                  ))}
+                  {selectedDayRecords.length === 0 && (
                     <p className="text-xs text-gray-400">No attendance logged for this date.</p>
                   )}
 
@@ -2823,9 +1171,12 @@ export default function StudentAttendanceHistory({
                       {selectedDayNotes.map((n) => (
                         <div
                           key={n.id}
-                          className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200"
+                          className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-800 dark:text-amber-200"
                         >
-                          <span className="font-bold">{n.teacherName || 'Teacher'}: </span>
+                          <span className="font-bold">
+                            {n.teacherName || 'Teacher'}
+                            {n.subject ? ` (${n.subject})` : ''}:{' '}
+                          </span>
                           <span>{n.note}</span>
                         </div>
                       ))}
@@ -2937,6 +1288,8 @@ export default function StudentAttendanceHistory({
         </div>
       </div>
 
+      {isQrOpen && <CheckInQrModal studentName={studentName} onClose={() => setIsQrOpen(false)} />}
+
       {/* Teacher Circle Picture & Schedule Notes Modal */}
       {selectedTeacherModal && (
         <div
@@ -2957,7 +1310,7 @@ export default function StudentAttendanceHistory({
               </button>
             </div>
             <div className="w-28 h-28 mx-auto rounded-full overflow-hidden border-4 border-indigo-500 bg-indigo-600 flex items-center justify-center text-3xl font-black text-white shadow-lg">
-              {isValidImageSource(selectedTeacherModal.avatar) ? (
+              {selectedTeacherModal.avatar ? (
                 <img
                   src={selectedTeacherModal.avatar}
                   alt={selectedTeacherModal.name}
@@ -2990,7 +1343,7 @@ export default function StudentAttendanceHistory({
               if (modalNotes.length === 0) {
                 return (
                   <p className="text-xs text-slate-400">
-                    No active notes or schedules for today.
+                    No notes from this teacher.
                   </p>
                 );
               }
@@ -3006,8 +1359,12 @@ export default function StudentAttendanceHistory({
                       className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs space-y-1"
                     >
                       <div className="flex items-center justify-between text-[10px] text-amber-300 font-bold">
-                        <span>Schedule: {n.scheduleDate || n.date}</span>
-                        <span>{n.isAdvance ? 'Advance (2-day)' : 'Daily (1-day)'}</span>
+                        <span>Date: {n.date}</span>
+                        {n.timeIn && (
+                          <span>
+                            {n.timeIn} - {n.timeOut}
+                          </span>
+                        )}
                       </div>
                       <p className="text-white font-semibold">{n.note}</p>
                     </div>
@@ -3120,7 +1477,7 @@ export default function StudentAttendanceHistory({
                 </label>
                 <label className="flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-slate-950 border border-dashed border-indigo-500/50 text-indigo-300 font-bold cursor-pointer hover:bg-indigo-950/30">
                   <Upload size={14} />
-                  <span>Choose Photo</span>
+                  <span>{newPhotoUrl ? 'Photo chosen (Save Changes to keep it)' : 'Choose Photo'}</span>
                   <input
                     type="file"
                     accept="image/*"
@@ -3128,6 +1485,19 @@ export default function StudentAttendanceHistory({
                     className="hidden"
                   />
                 </label>
+              </div>
+
+              <div>
+                <label className="text-slate-400 font-bold block mb-1">
+                  Current Password (needed to change it)
+                </label>
+                <input
+                  type={showPassword ? 'text' : 'password'}
+                  autoComplete="current-password"
+                  value={currentPassword}
+                  onChange={(e) => setCurrentPassword(e.target.value)}
+                  className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white"
+                />
               </div>
 
               <div className="relative">

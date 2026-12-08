@@ -4,28 +4,33 @@ As of December 8, 2026
 
 HIGH PRIORITY (wrong or lost attendance data)
 
-[ ] 1. Wrong date for early classes.
+[x] 1. Wrong date for early classes.
        The server saves the date in UTC. In the Philippines, any check-in
        before 8:00 AM is saved under the previous day.
+       Fixed for new records. Records saved earlier keep their old date.
        Where: server.ts, attendance scan and verify-attendance routes.
 
-[ ] 2. Nobody is ever marked Late or Absent.
-       The server saves every record as "Present". "Late" is only worked out
-       in the browser and is not stored. The mobile app can only display it.
-       Where: server.ts, attendance routes.
+[x] 2. Late and Absent are now saved by the server.
+       On time: up to the start time. Late: until the absent cutoff. Absent:
+       after the cutoff, or no check-in by the end of a scheduled class.
+       Teachers can correct a status in Attendance Records. Days with the
+       note "No Class", "Holiday" or "Suspended" are skipped, and so are days
+       the admin marked as no class. Only dates on the class's schedule
+       count as class days. Older records keep their old status.
+       Where: src/lib/attendance.ts.
 
-[ ] 3. Duplicate check-ins are possible.
+[x] 3. Duplicate check-ins are possible.
        Only the screen blocks a second Time In or Time Out, so another
        device or browser can submit again. The server should reject a second
        record for the same student, section, day and type.
        Where: server.ts, attendance routes.
 
-[ ] 4. The Time Out button does not reach the server.
+[x] 4. The Time Out button does not reach the server.
        It saves in the browser only. (Submitting the form with Time-Out
        selected does reach the server.)
-       Where: src/components/StudentPortal.tsx, src/App.tsx (/api/records/add).
+       The check-in page has since moved to the tablet.
 
-[ ] 5. Student attendance history does not load from the server.
+[x] 5. Student attendance history does not load from the server.
        The page asks for /api/student/records, which does not exist. The
        mobile app has no history screen until this endpoint is added.
        Where: src/components/StudentAttendanceHistory.tsx.
@@ -33,45 +38,58 @@ HIGH PRIORITY (wrong or lost attendance data)
 
 FEATURES THE SCREENS OFFER BUT THE SERVER DOES NOT HAVE
 
-[ ] 6. Teacher "Configure Security" (change username/password): /api/teacher/me
-[ ] 7. Teacher password recovery:
+[x] 6. Teacher "Configure Security" (change username/password): /api/teacher/me
+[x] 7. Teacher password recovery:
        /api/auth/verify-teacher-account
        /api/auth/teacher-password-reset-request
-[ ] 8. One-time code check on the login page: /api/auth/verify-otp
-[ ] 9. Calendar notes shown to students: /api/student/calendar-notes
+[x] 8. One-time code check on the login page: /api/auth/verify-otp
+[x] 9. Calendar notes shown to students: /api/student/calendar-notes
        Teacher calendar notes are kept in the teacher's browser only.
+       Fixed for new notes. Notes typed earlier were never sent to the server
+       and must be entered again.
 
 
 SECURITY
 
-[ ] 10.  The old Render database password is still in git history
-        (add-admin.ts). Delete that database or change the password.
-[ ] 11. A QR code does not prove a student is in class. Check-in works without
-        one, and a photo of the code can be shared.
-        Options: require the QR, make it expire, check location.
-[ ] 12. A student can check in to any section, not only their own.
-[ ] 13. "Must change password" is enforced by the screen only, not the server.
-[ ] 14. The admin screen still keeps some student passwords in the browser.
-        Where: src/components/AdminDashboard.tsx (student_pass_...).
-[ ] 15. Face verification is switched off. The face routes always succeed.
-[ ] 16. The wrong-password lockout is held in memory and resets on restart.
+[x] 10. The old Render database is deleted, so its password in git history
+        (add-admin.ts) no longer works.
+[x] 11. Check-in works only on a tablet that a teacher has set up with a QR
+        code. The setup code works once, for 5 minutes. A student's own QR
+        code changes every minute. The check-in page on the website is gone.
+[x] 12. Students can only check in to classes they take.
+[x] 13. "Must change password" is enforced by the server, also at check-in.
+[x] 14. The admin screen no longer keeps student passwords in the browser.
+[x] 16. The wrong-password lockout is kept in the database.
 
 
 DATA AND PERFORMANCE
 
-[ ] 17. Screens keep their own copies of data in the browser, so two devices
+[x] 17. Screens keep their own copies of data in the browser, so two devices
         can show different things. The server should be the only source.
 [x] 18. Photos are now saved to S3-compatible storage when S3_* settings are
         present. A photo link works for anyone who has it (random file name).
-[ ] 19. Most requests load every teacher, student (with photo), subject,
-        section and schedule. This will get slow as the school adds users.
+[x] 19. Requests load only the rows they need. Printed monthly reports and
+        student calendars include every record, not just the latest 500.
 
 
 CLEANUP
 
-[ ] 20. Delete the unused old folder prisma/migrations. The migrations in use
-        are in prisma/db-migrations.
-[ ] 21. Delete unused files: attendance_db.json (empty), check-db.ts,
-        check-faces.ts, inspect-face.mjs, add-admin.ts.
-[ ] 22. There are no automated tests.
-[ ] 23. The large screen files (2,000 to 5,000 lines) should be split up.
+[x] 20. The unused folder prisma/migrations is deleted.
+[x] 21. Unused files are deleted.
+[x] 22. Automated tests: npm test (needs the database: npm run services:up).
+[x] 23. The teacher and admin screens are split into src/components/teacher
+        and src/components/admin.
+
+
+SECTIONS AND SUBJECTS
+
+[x] 24. A section can have many subjects, each with its own teacher, and a
+        subject can have many teachers. Attendance is saved per subject.
+        Teachers can add irregular students to a class.
+[ ] 25. The check-in app (Expo) must be changed to the tablet version.
+        Instructions: docs/TABLET_APP_PROMPT.md. The old app does not work
+        with this version, so deploy both together.
+[ ] 26. Back up the online database before deploying. It is updated when the
+        new version starts.
+[ ] 27. After the update, give a section to every student who has none.
+[ ] 28. Ask the registrar whether CTU also counts absences per subject.

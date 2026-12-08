@@ -184,20 +184,20 @@ export default function AboutUs({ onBackToHome }: AboutUsProps) {
           <div className="p-5 bg-indigo-50/50 dark:bg-indigo-950/30 border border-indigo-100 dark:border-indigo-900 rounded-2xl space-y-2">
             <div className="flex items-center gap-2 text-indigo-600 dark:text-indigo-400 font-bold text-sm">
               <ShieldCheck size={18} />
-              <span>Facial Biometric Security Verification</span>
+              <span>Photo at Every Check-In</span>
             </div>
             <p className="text-xs text-gray-600 dark:text-gray-300 leading-relaxed">
-              Students must complete a live facial scan during check-in to ensure authentic attendance submission and eliminate proxy sign-ins.
+              Students take a live photo at every check-in, so the teacher can see who submitted each attendance.
             </p>
           </div>
 
           <div className="p-5 bg-indigo-50/50 dark:bg-indigo-950/30 border border-indigo-100 dark:border-indigo-900 rounded-2xl space-y-2">
             <div className="flex items-center gap-2 text-indigo-600 dark:text-indigo-400 font-bold text-sm">
               <QrCode size={18} />
-              <span>QR Code &amp; Manual Section Selection</span>
+              <span>One Tablet for the Whole Class</span>
             </div>
             <p className="text-xs text-gray-600 dark:text-gray-300 leading-relaxed">
-              Users can quickly scan section QR codes or use manual instructor and subject selection with verified teacher profile picture previews.
+              The teacher sets up the check-in tablet with a QR code. Students then check in with the QR code from their own account, or with their name and password.
             </p>
           </div>
 
@@ -217,7 +217,7 @@ export default function AboutUs({ onBackToHome }: AboutUsProps) {
               <span>Automated Punctuality Status</span>
             </div>
             <p className="text-xs text-gray-600 dark:text-gray-300 leading-relaxed">
-              The system automatically calculates arrival times and marks attendance records as Present, Late, or Time Out based on schedules.
+              The system automatically calculates arrival times and marks attendance records as Present, Late, or Absent based on schedules.
             </p>
           </div>
         </div>
@@ -317,7 +317,7 @@ export default function AboutUs({ onBackToHome }: AboutUsProps) {
           onClick={onBackToHome}
           className="px-8 py-3 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl text-sm transition shadow-lg cursor-pointer"
         >
-          Return to Attendance Portal
+          Return to the Portal
         </button>
       </div>
 

@@ -16,17 +16,20 @@ enum FaceVerificationStatus {
 }
 
 model Teacher {
-  id           String       @id @default(uuid())
-  username     String       @unique
-  name         String
-  passwordHash String
-  email        String?
-  photo        String?
-  subjects     Subject[]
-  sections     Section[]
-  students     Student[]
-  logs         TeacherLog[]
-  createdAt    DateTime     @default(now())
+  id            String                @id @default(uuid())
+  username      String                @unique
+  name          String
+  passwordHash  String
+  email         String?
+  photo         String?
+  subjects      Subject[]
+  classes       Class[]
+  tablets       Tablet[]
+  logs          TeacherLog[]
+  studentNotes  StudentNote[]
+  classDays     TeacherClassDay[]
+  resetRequests TeacherResetRequest[]
+  createdAt     DateTime              @default(now())
 
   @@index([name])
 }
@@ -46,63 +49,110 @@ model TeacherLog {
 model Subject {
   id        String    @id @default(uuid())
   name      String    @unique
-  teacherId String?
-  teacher   Teacher?  @relation(fields: [teacherId], references: [id], onDelete: SetNull)
-  students  Student[]
-  sections  Section[]
+  teachers  Teacher[]
+  classes   Class[]
   createdAt DateTime  @default(now())
-
-  @@index([teacherId])
 }
 
+// A group of students
 model Section {
+  id        String    @id @default(uuid())
+  name      String
+  classes   Class[]
+  students  Student[]
+  createdAt DateTime  @default(now())
+}
+
+// One subject of a section, with its teacher and usual hours. Its students are those of the
+// section, plus or minus the exceptions (see src/lib/classes.ts).
+model Class {
   id                     String             @id @default(uuid())
-  name                   String
+  sectionId              String
+  section                Section            @relation(fields: [sectionId], references: [id], onDelete: Restrict)
   subjectId              String?
   subject                Subject?           @relation(fields: [subjectId], references: [id], onDelete: SetNull)
+  teacherId              String?
+  teacher                Teacher?           @relation(fields: [teacherId], references: [id], onDelete: SetNull)
   room                   String?
   startTime              String?
   endTime                String?
   absentCutoffTime       String?
   requireTeacherApproval Boolean            @default(false)
-  teacherId              String?
-  teacher                Teacher?           @relation(fields: [teacherId], references: [id], onDelete: SetNull)
-  students               Student[]
-  schedules              SectionSchedule[]
-  qrSessions             QRSession[]
+  exceptions             ClassException[]
+  schedules              ClassSchedule[]
   records                AttendanceRecord[]
   createdAt              DateTime           @default(now())
 
+  @@unique([sectionId, subjectId])
   @@index([teacherId])
   @@index([subjectId])
 }
 
-model SectionSchedule {
-  id               String   @id @default(uuid())
-  sectionId        String
-  section          Section  @relation(fields: [sectionId], references: [id], onDelete: Cascade)
+enum ClassExceptionType {
+  ADDED // from another section, but takes this class
+  DROPPED // in the section, but does not take this class
+}
+
+// For irregular students only
+model ClassException {
+  classId   String
+  class     Class              @relation(fields: [classId], references: [id], onDelete: Cascade)
+  studentId String
+  student   Student            @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  type      ClassExceptionType
+  createdAt DateTime           @default(now())
+
+  @@id([classId, studentId])
+  @@index([studentId])
+}
+
+// A date on which the class meets
+model ClassSchedule {
+  id               String    @id @default(uuid())
+  classId          String
+  class            Class     @relation(fields: [classId], references: [id], onDelete: Cascade)
   date             String
   room             String
   startTime        String
   absentCutoffTime String
   endTime          String
-  createdAt        DateTime @default(now())
+  note             String?
+  // Set once the students who missed this class have been recorded as Absent
+  absencesMarkedAt DateTime?
+  createdAt        DateTime  @default(now())
 
-  @@index([sectionId])
+  @@unique([classId, date])
+  @@index([date])
+}
+
+// A check-in tablet. The teacher's QR code holds the setup code, which the tablet exchanges
+// once for its own token. Only hashes of both are stored.
+model Tablet {
+  id            String    @id @default(uuid())
+  teacherId     String
+  teacher       Teacher   @relation(fields: [teacherId], references: [id], onDelete: Cascade)
+  codeHash      String?   @unique
+  codeExpiresAt DateTime?
+  tokenHash     String?   @unique
+  connectedAt   DateTime?
+  lastSeenAt    DateTime?
+  createdAt     DateTime  @default(now())
+
+  @@index([teacherId])
 }
 
 model Student {
-  id                     String                 @id @default(uuid())
-  studentCode            String?                @unique @db.VarChar(6)
-  name                   String
-  username               String?                @unique
-  email                  String?
-  photoUrl               String?
-  passwordHash           String
-  mustChangePassword     Boolean                @default(true)
-  passwordChangedAt      DateTime?
-  isVerified             Boolean                @default(true)
-  isActive               Boolean                @default(true)
+  id                 String    @id @default(uuid())
+  studentCode        String?   @unique @db.VarChar(6)
+  name               String
+  username           String?   @unique
+  email              String?
+  photoUrl           String?
+  passwordHash       String
+  mustChangePassword Boolean   @default(true)
+  passwordChangedAt  DateTime?
+  isVerified         Boolean   @default(true)
+  isActive           Boolean   @default(true)
 
   faceVerificationStatus FaceVerificationStatus @default(DISABLED)
   faceTemplateEncrypted  String?
@@ -111,56 +161,40 @@ model Student {
   faceResetAt            DateTime?
   faceResetByAdminId     String?
 
-  teacherId              String?
-  teacher                Teacher?               @relation(fields: [teacherId], references: [id], onDelete: SetNull)
+  sectionId String?
+  section   Section? @relation(fields: [sectionId], references: [id], onDelete: SetNull)
 
-  subjectId              String?
-  subject                Subject?               @relation(fields: [subjectId], references: [id], onDelete: SetNull)
+  exceptions     ClassException[]
+  records        AttendanceRecord[]
+  resetRequests  PasswordResetRequest[]
+  notes          StudentNote[]
+  faceChallenges FaceChallenge[]
+  createdAt      DateTime               @default(now())
+  updatedAt      DateTime               @default(now()) @updatedAt
 
-  sectionId              String?
-  section                Section?               @relation(fields: [sectionId], references: [id], onDelete: SetNull)
-
-  records                AttendanceRecord[]
-  resetRequests          PasswordResetRequest[]
-  faceChallenges         FaceChallenge[]
-  createdAt              DateTime               @default(now())
-  updatedAt              DateTime               @default(now()) @updatedAt
-
-  @@index([teacherId, sectionId])
-  @@index([subjectId])
+  @@index([sectionId])
   @@index([name])
 }
 
 model FaceChallenge {
-  id        String   @id @default(uuid())
+  id        String    @id @default(uuid())
   studentId String
-  student   Student  @relation(fields: [studentId], references: [id], onDelete: Cascade)
-  purpose   String   // ENROLL | LOGIN | ATTENDANCE
-  nonce     String   @unique
+  student   Student   @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  purpose   String // ENROLL | LOGIN | ATTENDANCE
+  nonce     String    @unique
   expiresAt DateTime
   usedAt    DateTime?
-  createdAt DateTime @default(now())
+  createdAt DateTime  @default(now())
 
   @@index([studentId])
-}
-
-model QRSession {
-  id        String   @id @default(uuid())
-  sectionId String
-  section   Section  @relation(fields: [sectionId], references: [id], onDelete: Cascade)
-  type      String
-  token     String   @unique
-  createdAt DateTime @default(now())
-
-  @@index([sectionId])
 }
 
 model AttendanceRecord {
   id        String   @id @default(uuid())
   studentId String
   student   Student  @relation(fields: [studentId], references: [id], onDelete: Cascade)
-  sectionId String?
-  section   Section? @relation(fields: [sectionId], references: [id], onDelete: SetNull)
+  classId   String?
+  class     Class?   @relation(fields: [classId], references: [id], onDelete: SetNull)
   type      String
   status    String
   date      String
@@ -169,7 +203,7 @@ model AttendanceRecord {
   createdAt DateTime @default(now())
 
   @@index([studentId])
-  @@index([sectionId])
+  @@index([classId, date])
   @@index([studentId, date])
 }
 
@@ -186,4 +220,49 @@ model PasswordResetRequest {
 
   @@index([studentId])
   @@index([studentCode])
+}
+
+// A teacher's message about one student on one date
+model StudentNote {
+  id        String   @id @default(uuid())
+  teacherId String
+  teacher   Teacher  @relation(fields: [teacherId], references: [id], onDelete: Cascade)
+  studentId String
+  student   Student  @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  date      String
+  tag       String
+  message   String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @default(now()) @updatedAt
+
+  @@unique([teacherId, studentId, date])
+  @@index([studentId])
+}
+
+// Set by the admin on a teacher's class calendar
+model TeacherClassDay {
+  teacherId String
+  teacher   Teacher @relation(fields: [teacherId], references: [id], onDelete: Cascade)
+  date      String
+  status    String // Present | No Class
+
+  @@id([teacherId, date])
+}
+
+model TeacherResetRequest {
+  id        String   @id @default(uuid())
+  teacherId String
+  teacher   Teacher  @relation(fields: [teacherId], references: [id], onDelete: Cascade)
+  note      String?
+  status    String   @default("PENDING") // PENDING | DONE | REJECTED
+  createdAt DateTime @default(now())
+
+  @@index([teacherId])
+}
+
+// Failed password and code attempts, so the lockout survives a restart
+model FailedAttempt {
+  key     String   @id
+  count   Int
+  resetAt DateTime
 }
