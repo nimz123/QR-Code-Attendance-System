@@ -293,6 +293,29 @@ function randomPassword(): string {
   return crypto.randomBytes(6).toString('base64url');
 }
 
+// Temporary passwords are stored encrypted so that the admin can look them up again
+const TEMP_PASSWORD_KEY = crypto.createHash('sha256').update(`${JWT_SECRET}:temp-password`).digest();
+
+function encryptTempPassword(password: string): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', TEMP_PASSWORD_KEY, iv);
+  const text = Buffer.concat([cipher.update(password, 'utf8'), cipher.final()]);
+  return Buffer.concat([iv, cipher.getAuthTag(), text]).toString('base64');
+}
+
+// Empty when there is none, or when JWT_SECRET was changed since it was saved
+function decryptTempPassword(stored: string | null): string {
+  if (!stored) return '';
+  try {
+    const raw = Buffer.from(stored, 'base64');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', TEMP_PASSWORD_KEY, raw.subarray(0, 12));
+    decipher.setAuthTag(raw.subarray(12, 28));
+    return Buffer.concat([decipher.update(raw.subarray(28)), decipher.final()]).toString('utf8');
+  } catch {
+    return '';
+  }
+}
+
 function isBcryptHashValue(value: unknown): boolean {
   return (
     typeof value === 'string' &&
@@ -1048,7 +1071,12 @@ app.post('/api/auth/change-password', verifyToken, async (req: any, res) => {
     const passwordHash = await bcrypt.hash(newPassword, 10);
     const updated = await prisma.student.update({
       where: { id: student.id },
-      data: { passwordHash, mustChangePassword: false, passwordChangedAt: new Date() }
+      data: {
+        passwordHash,
+        mustChangePassword: false,
+        tempPasswordEncrypted: null,
+        passwordChangedAt: new Date()
+      }
     });
 
     return res.json({
@@ -1240,7 +1268,12 @@ app.post('/api/auth/reset-password', limitFailures, async (req, res) => {
     const passwordHash = await bcrypt.hash(newPassword, 10);
     await prisma.student.update({
       where: { id: student.id },
-      data: { passwordHash, mustChangePassword: false, passwordChangedAt: new Date() }
+      data: {
+        passwordHash,
+        mustChangePassword: false,
+        tempPasswordEncrypted: null,
+        passwordChangedAt: new Date()
+      }
     });
     await prisma.passwordResetRequest.update({
       where: { id: resetReq.id },
@@ -1483,7 +1516,10 @@ app.get('/api/state/admin', requireRole('admin'), async (_req, res) => {
         createdAt: t.createdAt
       })),
       students: students.map((s) => ({
-        ...formatStudentResponse(s),
+        ...formatStudentResponse(
+          s,
+          s.mustChangePassword ? decryptTempPassword(s.tempPasswordEncrypted) : ''
+        ),
         classIds: classes.filter((c) => isInClass(s, c)).map((c) => c.id)
       })),
       subjects: subjects.map(({ teachers: theirs, ...sub }) => ({
@@ -1746,6 +1782,7 @@ app.post('/api/admin/students', requireRole('admin'), async (req, res) => {
       email,
       passwordHash,
       mustChangePassword: true,
+      tempPasswordEncrypted: encryptTempPassword(tempPassword),
       passwordChangedAt: null,
       isVerified: Boolean(photoUrl),
       isActive: true,
@@ -1798,6 +1835,31 @@ app.delete('/api/admin/students/:id', requireRole('admin'), async (req, res) => 
   }
 });
 
+// Only for students who have not set their own password yet
+app.post('/api/admin/students/:id/temporary-password', requireRole('admin'), async (req, res) => {
+  try {
+    const student = await findStudent(req.params.id);
+    if (!student) return res.status(404).json({ success: false, error: 'Student not found' });
+    const temporaryPassword = randomPassword();
+    const { count } = await prisma.student.updateMany({
+      where: { id: student.id, mustChangePassword: true },
+      data: {
+        passwordHash: await bcrypt.hash(temporaryPassword, 10),
+        tempPasswordEncrypted: encryptTempPassword(temporaryPassword)
+      }
+    });
+    if (!count) {
+      return res
+        .status(409)
+        .json({ success: false, error: 'This student has already set their own password.' });
+    }
+    return res.json({ success: true, temporaryPassword });
+  } catch (err) {
+    console.error('POST /api/admin/students/:id/temporary-password error:', err);
+    return res.status(500).json({ success: false, error: 'Failed to create a temporary password' });
+  }
+});
+
 app.put('/api/admin/students/:id/section', requireRole('admin'), async (req, res) => {
   try {
     const sectionId = req.body?.sectionId ? String(req.body.sectionId) : null;
@@ -1842,7 +1904,7 @@ app.get('/api/state/teacher', requireRole('teacher'), async (req: any, res) => {
         // Theirs, and those waiting for a section
         prisma.student.findMany({
           where: { isActive: true, OR: [{ sectionId: null }, studentsOfTeacher(teacherId)] },
-          omit: { passwordHash: true, faceTemplateEncrypted: true },
+          omit: { passwordHash: true, tempPasswordEncrypted: true, faceTemplateEncrypted: true },
           include: { section: { select: { id: true, name: true } } },
           orderBy: { name: 'asc' }
         }),

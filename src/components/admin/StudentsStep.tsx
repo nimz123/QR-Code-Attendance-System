@@ -37,8 +37,8 @@ export default function StudentsStep({ state }: { state: AdminDashboardState }) 
           <p className="text-[11px] text-amber-300/90 bg-amber-500/10 border border-amber-500/25 rounded-xl px-3 py-2">
             Student <strong>Username</strong> is their <strong>Full Name</strong>. Duplicate{' '}
             <strong>Name + Surname</strong> is blocked. The system creates a{' '}
-            <strong>temporary password</strong> and shows it once; the student must change it at
-            the first sign-in.
+            <strong>temporary password</strong>, shown in the student&apos;s Profile until the
+            student changes it at the first sign-in.
           </p>
 
           <div>
