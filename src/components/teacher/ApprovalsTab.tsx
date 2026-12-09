@@ -1,4 +1,6 @@
+import { useState } from "react";
 import Avatar from "./Avatar";
+import PhotoDialog, { type PhotoComparison } from "./PhotoDialog";
 import type { TeacherDashboardState } from "./useTeacherDashboard";
 
 export default function ApprovalsTab({ state }: { state: TeacherDashboardState }) {
@@ -7,6 +9,7 @@ export default function ApprovalsTab({ state }: { state: TeacherDashboardState }
     classStudents,
     handleApproveAttendance
   } = state;
+  const [openPhotos, setOpenPhotos] = useState<PhotoComparison | null>(null);
 
   return (
     <div className="bg-[#0d1322] border border-slate-800 rounded-2xl p-5 space-y-4">
@@ -26,7 +29,13 @@ export default function ApprovalsTab({ state }: { state: TeacherDashboardState }
                 className="bg-[#131b2e] border border-amber-500/30 rounded-xl p-4 flex flex-col md:flex-row items-center justify-between gap-4 text-xs"
               >
                 <div className="flex items-center gap-4">
-                  <div className="flex gap-2 text-center text-[10px] text-slate-400">
+                  <button
+                    type="button"
+                    title="View larger photos"
+                    aria-label={`View larger photos of ${sName}`}
+                    onClick={() => setOpenPhotos({ record: rec, profilePhoto: student?.photoUrl })}
+                    className="flex gap-2 text-center text-[10px] text-slate-400 hover:text-white cursor-zoom-in"
+                  >
                     <div className="space-y-1">
                       <Avatar name={sName} photoUrl={rec.photoUrl} size="w-16 h-16" />
                       <p>Check-in</p>
@@ -35,7 +44,7 @@ export default function ApprovalsTab({ state }: { state: TeacherDashboardState }
                       <Avatar name={sName} photoUrl={student?.photoUrl} size="w-16 h-16" />
                       <p>Profile</p>
                     </div>
-                  </div>
+                  </button>
                   <div>
                     <p className="font-bold text-white">{sName}</p>
                     <p className="text-[11px] font-mono text-emerald-400">ID: {rec.studentCode}</p>
@@ -75,6 +84,7 @@ export default function ApprovalsTab({ state }: { state: TeacherDashboardState }
           })}
         </div>
       )}
+      {openPhotos && <PhotoDialog photos={openPhotos} onClose={() => setOpenPhotos(null)} />}
     </div>
   );
 }

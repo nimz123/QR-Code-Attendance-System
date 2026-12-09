@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { LoaderCircle, X } from 'lucide-react';
+import { Download, LoaderCircle, X } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 
 // The student's own code for the check-in tablet. A new one every minute; each works for two.
@@ -65,9 +65,19 @@ export default function CheckInQrModal({
           <LoaderCircle size={24} className="animate-spin text-slate-400 mx-auto my-16" />
         )}
         <p className="text-sm font-bold text-indigo-300">{studentName}</p>
+        {qrImageUrl && (
+          <a
+            href={qrImageUrl}
+            download="my-check-in-qr.png"
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold transition"
+          >
+            <Download size={14} />
+            <span>Download QR Code</span>
+          </a>
+        )}
         <p className="text-xs text-slate-400">
           Show this code to the check-in tablet in your classroom, then take your photo. It changes
-          every minute, so a saved picture of it does not work.
+          every minute. A downloaded code stops working within 2 minutes, so download a new one each time.
         </p>
       </div>
     </div>

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { CheckCircle2, Tablet as TabletIcon } from "lucide-react";
+import { CheckCircle2, Download, Tablet as TabletIcon } from "lucide-react";
 import { apiFetch } from "../../lib/api";
 
 interface Tablet {
@@ -112,10 +112,18 @@ export default function TabletTab() {
             <div className="bg-white p-4 rounded-2xl shadow-lg">
               <img src={code.qrImageUrl} alt="Tablet setup QR code" className="w-56 h-56 object-contain" />
             </div>
+            <a
+              href={code.qrImageUrl}
+              download="tablet-setup-qr.png"
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold transition"
+            >
+              <Download size={14} />
+              <span>Download QR Code</span>
+            </a>
             <p className="text-slate-400 text-center">
               Works for one tablet, until{" "}
-              {new Date(code.expiresAt).toLocaleTimeString("en-US", { timeStyle: "short" })}. Show it
-              to the tablet only, not to students.
+              {new Date(code.expiresAt).toLocaleTimeString("en-US", { timeStyle: "short" })}. A
+              downloaded code expires at the same time. Show it to the tablet only, not to students.
             </p>
           </div>
         )}

@@ -1,5 +1,7 @@
+import { useState } from "react";
 import { Printer } from "lucide-react";
 import Avatar from "./Avatar";
+import PhotoDialog, { type PhotoComparison } from "./PhotoDialog";
 import { classLabel, normalizeStrictAttendanceStatus } from "./shared";
 import type { TeacherDashboardState } from "./useTeacherDashboard";
 
@@ -13,9 +15,11 @@ export default function RecordsTab({ state }: { state: TeacherDashboardState }) 
     setPrintMonthFilter,
     records,
     shownRecords,
+    classStudents,
     loading,
     handleApproveAttendance
   } = state;
+  const [openPhotos, setOpenPhotos] = useState<PhotoComparison | null>(null);
 
   return (
     <div className="bg-[#0d1322] border border-slate-800 rounded-2xl p-5 space-y-4">
@@ -105,7 +109,26 @@ export default function RecordsTab({ state }: { state: TeacherDashboardState }) 
                     <td className="py-3">
                       <div className="flex items-center gap-3">
                         {/* The photo taken at this check-in, so the teacher can see who it was */}
-                        <Avatar name={sName} photoUrl={rec.photoUrl} size="w-9 h-9" />
+                        {rec.photoUrl ? (
+                          <button
+                            type="button"
+                            title="View larger photos"
+                            aria-label={`View larger photos of ${sName}`}
+                            onClick={() =>
+                              setOpenPhotos({
+                                record: rec,
+                                profilePhoto: classStudents.find(
+                                  (row) => row.student.id === rec.studentCode
+                                )?.student.photoUrl
+                              })
+                            }
+                            className="cursor-zoom-in shrink-0"
+                          >
+                            <Avatar name={sName} photoUrl={rec.photoUrl} size="w-9 h-9" />
+                          </button>
+                        ) : (
+                          <Avatar name={sName} size="w-9 h-9" />
+                        )}
                         <div>
                           <p className="font-bold text-white">{sName}</p>
                           <p className="text-[10px] font-mono text-emerald-400">
@@ -157,6 +180,7 @@ export default function RecordsTab({ state }: { state: TeacherDashboardState }) 
           </table>
         </div>
       )}
+      {openPhotos && <PhotoDialog photos={openPhotos} onClose={() => setOpenPhotos(null)} />}
     </div>
   );
 }
