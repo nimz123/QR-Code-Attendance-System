@@ -1,6 +1,7 @@
 import { Search, UserCheck } from 'lucide-react';
 import { ClassEntry } from './shared';
 import type { AdminDashboardState } from './useAdminDashboard';
+import { formatTime } from '../../lib/dates';
 
 export default function AssignStep({ state }: { state: AdminDashboardState }) {
   const {
@@ -26,7 +27,7 @@ export default function AssignStep({ state }: { state: AdminDashboardState }) {
   const classesOf = (sectionId: string) => classes.filter((c) => c.sectionId === sectionId);
   const describe = (cls: ClassEntry) =>
     `${cls.subject?.name || 'No subject'}, ${teacherName(cls.teacherId)}${
-      cls.startTime ? `, ${cls.startTime} - ${cls.endTime}` : ''
+      cls.startTime ? `, ${formatTime(cls.startTime)} - ${formatTime(cls.endTime)}` : ''
     }`;
 
   return (

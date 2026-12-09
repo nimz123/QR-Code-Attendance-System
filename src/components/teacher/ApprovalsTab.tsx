@@ -2,6 +2,7 @@ import { useState } from "react";
 import Avatar from "./Avatar";
 import PhotoDialog, { type PhotoComparison } from "./PhotoDialog";
 import type { TeacherDashboardState } from "./useTeacherDashboard";
+import { formatTime } from '../../lib/dates';
 
 export default function ApprovalsTab({ state }: { state: TeacherDashboardState }) {
   const {
@@ -52,7 +53,7 @@ export default function ApprovalsTab({ state }: { state: TeacherDashboardState }
                       {rec.sectionName} - {rec.subjectName}
                     </p>
                     <p className="text-slate-400">
-                      Time In on {rec.date} at {rec.time}
+                      Time In on {rec.date} at {formatTime(rec.time)}
                     </p>
                   </div>
                 </div>

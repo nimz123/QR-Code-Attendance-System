@@ -1,6 +1,7 @@
 import { Printer, Trash2 } from "lucide-react";
 import { classLabel } from "./shared";
 import type { TeacherDashboardState } from "./useTeacherDashboard";
+import { formatTime } from '../../lib/dates';
 
 export default function ScheduleLogsTab({ state }: { state: TeacherDashboardState }) {
   const {
@@ -74,13 +75,13 @@ export default function ScheduleLogsTab({ state }: { state: TeacherDashboardStat
                                 {sch.room || cls.room || "N/A"}
                               </td>
                               <td className="py-2.5 text-slate-300">
-                                {sch.startTime}
+                                {formatTime(sch.startTime)}
                               </td>
                               <td className="py-2.5 text-amber-300">
-                                {sch.absentCutoffTime}
+                                {formatTime(sch.absentCutoffTime)}
                               </td>
                               <td className="py-2.5 text-slate-300">
-                                {sch.endTime}
+                                {formatTime(sch.endTime)}
                               </td>
                               <td className="py-2.5 text-amber-200 font-semibold">
                                 {sch.note || "-"}

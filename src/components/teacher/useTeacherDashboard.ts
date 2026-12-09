@@ -16,7 +16,7 @@ import {
   printTable,
   subjectLabel
 } from "./shared";
-import { localDate } from "../../lib/dates";
+import { localDate, formatTime } from "../../lib/dates";
 import { compressImageFile } from "../photoSync";
 import { apiFetch } from "../../lib/api";
 import { useServerRefresh } from "../../hooks/useServerRefresh";
@@ -269,8 +269,8 @@ export function useTeacherDashboard({ onLogout, onLogOut }: TeacherDashboardProp
         row.cls.section.name,
         subjectLabel(row.cls),
         row.lastDate,
-        row.timeIn,
-        row.timeOut,
+        formatTime(row.timeIn),
+        formatTime(row.timeOut),
         row.status
       ]),
       empty: "No student logs found."
@@ -290,9 +290,9 @@ export function useTeacherDashboard({ onLogout, onLogOut }: TeacherDashboardProp
           subjectLabel(cls),
           sch.date,
           sch.room || cls.room || "N/A",
-          sch.startTime,
-          sch.absentCutoffTime,
-          sch.endTime,
+          formatTime(sch.startTime),
+          formatTime(sch.absentCutoffTime),
+          formatTime(sch.endTime),
           sch.note || "-"
         ])
       ),
@@ -336,7 +336,7 @@ export function useTeacherDashboard({ onLogout, onLogOut }: TeacherDashboardProp
           rec.subjectName,
           `Time ${rec.type}`,
           rec.type === "Out" ? "-" : normalizeStrictAttendanceStatus(rec.status),
-          `${rec.date} ${rec.time || "-----"}`
+          `${rec.date} ${formatTime(rec.time) || "-----"}`
         ]),
       empty: "No attendance records match the selected filters."
     });

@@ -51,7 +51,7 @@ Keep and reuse what fits: the API client, UI components, theme, camera, QR scann
 
 ## Screen 4: Result
 
-- Name, subject, time and status: `Present` = on time, `Late`, `Absent` = arrived after the cutoff, `Pending Approval` = waiting for the teacher. For Time Out, only confirm that it was saved.
+- Name, subject, time and status: `Present` = by the cutoff, `Late` = after the cutoff, `Pending Approval` = waiting for the teacher. For Time Out, only confirm that it was saved.
 - Go back to Screen 2 after 5 seconds, or with a "Next Student" button.
 
 This tablet is shared. Clear the name, password, photo and `studentToken` after success, on cancel, and after 60 seconds without a touch on Screen 3. Never store or log them.

@@ -4,6 +4,7 @@ import Avatar from "./Avatar";
 import PhotoDialog, { type PhotoComparison } from "./PhotoDialog";
 import { classLabel, normalizeStrictAttendanceStatus } from "./shared";
 import type { TeacherDashboardState } from "./useTeacherDashboard";
+import { formatTime } from '../../lib/dates';
 
 export default function RecordsTab({ state }: { state: TeacherDashboardState }) {
   const {
@@ -171,7 +172,7 @@ export default function RecordsTab({ state }: { state: TeacherDashboardState }) 
                       )}
                     </td>
                     <td className="py-3 text-slate-300">
-                      {rec.date} {rec.time}
+                      {rec.date} {formatTime(rec.time)}
                     </td>
                   </tr>
                 );

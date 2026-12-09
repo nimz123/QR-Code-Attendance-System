@@ -18,14 +18,15 @@ export function minutesOfDay(value: string | null | undefined): number | null {
   return hours * 60 + Number(match[2]);
 }
 
-// Present up to the start time, Late until the absent cutoff, Absent after it
-export function statusForTimeIn(hours: ClassHours, time: string): 'Present' | 'Late' | 'Absent' {
+// Present up to the cutoff, Late after it. Absent is only for those who never check in.
+export function statusForTimeIn(hours: ClassHours, time: string): 'Present' | 'Late' {
   const now = minutesOfDay(time);
   const start = minutesOfDay(hours.startTime);
   const cutoff = minutesOfDay(hours.absentCutoffTime);
-  if (now === null || start === null || now <= start) return 'Present';
-  // a cutoff before the start is a mistake, so it is ignored
-  return cutoff !== null && cutoff >= start && now > cutoff ? 'Absent' : 'Late';
+  if (now === null || start === null) return 'Present';
+  // a cutoff before the start is a mistake, so the start is used instead
+  const lastOnTime = cutoff !== null && cutoff >= start ? cutoff : start;
+  return now <= lastOnTime ? 'Present' : 'Late';
 }
 
 const DAY = 24 * 60;

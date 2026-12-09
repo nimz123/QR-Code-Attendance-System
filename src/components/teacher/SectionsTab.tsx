@@ -11,6 +11,7 @@ import { useState } from "react";
 import Avatar from "./Avatar";
 import { TeacherClass, classLabel, normalizeStrictAttendanceStatus, subjectLabel } from "./shared";
 import { NEW_SECTION, type TeacherDashboardState } from "./useTeacherDashboard";
+import { formatTime } from '../../lib/dates';
 
 // The class list, and the irregular students who differ from their section
 function ClassDetails({ cls, state }: { cls: TeacherClass; state: TeacherDashboardState }) {
@@ -55,7 +56,7 @@ function ClassDetails({ cls, state }: { cls: TeacherClass; state: TeacherDashboa
                     Log:{" "}
                     <strong className="text-slate-200">
                       {latest
-                        ? `${normalizeStrictAttendanceStatus(latest.status)} (${latest.date} ${latest.time})`
+                        ? `${normalizeStrictAttendanceStatus(latest.status)} (${latest.date} ${formatTime(latest.time)})`
                         : "No log yet"}
                     </strong>
                   </p>
@@ -278,7 +279,7 @@ export default function SectionsTab({ state }: { state: TeacherDashboardState })
                 />
               </div>
               <div>
-                <label className="text-slate-400 font-bold block mb-1">Absent Cutoff</label>
+                <label className="text-slate-400 font-bold block mb-1">Late Cutoff</label>
                 <input
                   type="time"
                   required
@@ -504,7 +505,7 @@ export default function SectionsTab({ state }: { state: TeacherDashboardState })
                 />
               </div>
               <div className="col-span-2">
-                <label className="text-slate-400 font-bold block mb-1">Absent Cutoff</label>
+                <label className="text-slate-400 font-bold block mb-1">Late Cutoff</label>
                 <input
                   type="time"
                   value={scheduleCutoffTime}
@@ -512,7 +513,7 @@ export default function SectionsTab({ state }: { state: TeacherDashboardState })
                   className="w-full px-2.5 py-2 rounded-xl bg-[#070b14] border border-indigo-500/50 text-white font-mono font-bold cursor-pointer"
                 />
                 <p className="text-[10px] text-slate-400 mt-1">
-                  After the start: Late. After the cutoff, or never checked in: Absent. Use the note
+                  Until the cutoff: Present. After it: Late. Never checked in: Absent. Use the note
                   &quot;No Class&quot; for a day without class.
                 </p>
               </div>
@@ -591,10 +592,10 @@ export default function SectionsTab({ state }: { state: TeacherDashboardState })
                         Room: <strong className="text-slate-200">{cls.room || "N/A"}</strong>{" "}
                         | Time:{" "}
                         <strong className="text-indigo-300">
-                          {cls.startTime} - {cls.endTime}
+                          {formatTime(cls.startTime)} - {formatTime(cls.endTime)}
                         </strong>{" "}
                         | Absent after:{" "}
-                        <strong className="text-amber-300">{cls.absentCutoffTime}</strong>
+                        <strong className="text-amber-300">{formatTime(cls.absentCutoffTime)}</strong>
                       </p>
                     </div>
 
@@ -651,7 +652,7 @@ export default function SectionsTab({ state }: { state: TeacherDashboardState })
                       className="bg-[#070b14] border border-indigo-500/30 rounded-xl p-4 space-y-3"
                     >
                       <h4 className="text-xs font-bold text-indigo-300">
-                        Add a date to {classLabel(cls)} ({cls.startTime} - {cls.endTime})
+                        Add a date to {classLabel(cls)} ({formatTime(cls.startTime)} - {formatTime(cls.endTime)})
                       </h4>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
                         <div>

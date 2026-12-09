@@ -21,7 +21,7 @@ import {
 import CheckInQrModal from './CheckInQrModal';
 import { cleanPhotoUrl, compressImageFile } from './photoSync';
 import { apiFetch } from '../lib/api';
-import { localDate } from '../lib/dates';
+import { localDate, formatTime } from '../lib/dates';
 import { useServerRefresh } from '../hooks/useServerRefresh';
 
 interface StudentAttendanceHistoryProps {
@@ -696,8 +696,8 @@ export default function StudentAttendanceHistory({
                   <td className="py-2 px-2.5 text-black">{row.subject}</td>
                   <td className="py-2 px-2.5 text-black">{row.section}</td>
                   <td className="py-2 px-2.5 text-black">{row.date}</td>
-                  <td className="py-2 px-2.5 text-black">{row.timeIn}</td>
-                  <td className="py-2 px-2.5 text-black">{row.timeOut}</td>
+                  <td className="py-2 px-2.5 text-black">{formatTime(row.timeIn)}</td>
+                  <td className="py-2 px-2.5 text-black">{formatTime(row.timeOut)}</td>
                   <td className="py-2 px-2.5 font-semibold text-black">{row.status}</td>
                 </tr>
               ))}
@@ -719,7 +719,7 @@ export default function StudentAttendanceHistory({
                 {attendancePopup.status} ({attendancePopup.type || 'In'}) — {attendancePopup.date}
               </p>
               <p className="text-[11px] text-slate-300 mt-0.5">
-                Time: {attendancePopup.time || attendancePopup.timeIn || 'Recorded'}
+                Time: {formatTime(attendancePopup.time || attendancePopup.timeIn) || 'Recorded'}
               </p>
             </div>
           </div>
@@ -1150,7 +1150,7 @@ export default function StudentAttendanceHistory({
                   {selectedDayRecords.map((rec) => (
                     <p key={rec.id} className="text-xs text-gray-700 dark:text-gray-200">
                       <strong>{rec.subject || 'No subject'}</strong> • Time {rec.type}:{' '}
-                      <strong>{rec.time || '--'}</strong>
+                      <strong>{formatTime(rec.time) || '--'}</strong>
                       {rec.type === 'In' && (
                         <>
                           {' '}
@@ -1263,8 +1263,8 @@ export default function StudentAttendanceHistory({
                           <td className="py-3 text-indigo-500 dark:text-indigo-400 font-semibold">
                             {row.section}
                           </td>
-                          <td className="py-3 text-gray-600 dark:text-gray-300">{row.timeIn}</td>
-                          <td className="py-3 text-gray-600 dark:text-gray-300">{row.timeOut}</td>
+                          <td className="py-3 text-gray-600 dark:text-gray-300">{formatTime(row.timeIn)}</td>
+                          <td className="py-3 text-gray-600 dark:text-gray-300">{formatTime(row.timeOut)}</td>
                           <td className="py-3">
                             <span
                               className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border text-[11px] font-bold ${getStatusBadgeClasses(
@@ -1362,7 +1362,7 @@ export default function StudentAttendanceHistory({
                         <span>Date: {n.date}</span>
                         {n.timeIn && (
                           <span>
-                            {n.timeIn} - {n.timeOut}
+                            {formatTime(n.timeIn)} - {formatTime(n.timeOut)}
                           </span>
                         )}
                       </div>

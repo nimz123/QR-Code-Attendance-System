@@ -2107,7 +2107,7 @@ function readHours(body: any) {
   if (start === null || cutoff === null || end === null) error = 'Enter valid times.';
   else if (end <= start) error = 'The end time must be after the start time.';
   else if (cutoff < start || cutoff > end) {
-    error = 'The absent cutoff must be between the start and the end time.';
+    error = 'The late cutoff must be between the start and the end time.';
   }
   return { hours, error };
 }

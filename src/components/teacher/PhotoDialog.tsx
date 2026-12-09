@@ -2,6 +2,7 @@ import { useState } from "react";
 import { X } from "lucide-react";
 import { cleanPhotoUrl } from "../photoSync";
 import type { AttendanceRecord } from "./shared";
+import { formatTime } from '../../lib/dates';
 
 export interface PhotoComparison {
   record: AttendanceRecord;
@@ -54,7 +55,7 @@ export default function PhotoDialog({
           <div>
             <p className="text-sm font-bold">{name}</p>
             <p className="text-slate-400">
-              Time {record.type} on {record.date} at {record.time}
+              Time {record.type} on {record.date} at {formatTime(record.time)}
             </p>
           </div>
           <button

@@ -7,6 +7,7 @@ import {
 } from "./shared";
 import { apiFetch } from "../../lib/api";
 import { Calendar, StickyNote } from "lucide-react";
+import { formatTime } from '../../lib/dates';
 
 export function StudentAttendanceCalendar({
   studentId,
@@ -224,7 +225,7 @@ export function StudentAttendanceCalendar({
           {selectedDayDetails.logs.length > 0 ? (
             selectedDayDetails.logs.map((lg) => (
               <p key={lg.id} className="text-slate-300">
-                Time {lg.type} at <strong>{lg.time || "-----"}</strong> • Status:{" "}
+                Time {lg.type} at <strong>{formatTime(lg.time) || "-----"}</strong> • Status:{" "}
                 <strong>{normalizeStrictAttendanceStatus(lg.status)}</strong>
               </p>
             ))

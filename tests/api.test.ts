@@ -71,7 +71,7 @@ const soon = new Date(Date.now() + 20 * 60 * 1000);
 const startTime = localDate(soon) === localDate() ? soon.toTimeString().slice(0, 5) : '23:59';
 // Open now at any time of the day
 const ON_TIME = { startTime, absentCutoffTime: '23:59', endTime: '23:59' };
-const LATE = { startTime: '00:00', absentCutoffTime: '23:59', endTime: '23:59' };
+const LATE = { startTime: '00:00', absentCutoffTime: '00:00', endTime: '23:59' };
 const ENDED = { startTime: '00:00', absentCutoffTime: '00:00', endTime: '00:00' };
 
 let counter = 0;
@@ -173,13 +173,14 @@ after(async () => {
   await admin.$disconnect();
 });
 
-test('status depends on the start time and the absent cutoff', () => {
+test('status is Present up to the cutoff and Late after it', () => {
   const hours = { startTime: '08:00', absentCutoffTime: '08:30' };
   assert.equal(statusForTimeIn(hours, '07:10'), 'Present');
   assert.equal(statusForTimeIn(hours, '08:00'), 'Present');
-  assert.equal(statusForTimeIn(hours, '08:01'), 'Late');
-  assert.equal(statusForTimeIn(hours, '08:30'), 'Late');
-  assert.equal(statusForTimeIn(hours, '08:31'), 'Absent');
+  assert.equal(statusForTimeIn(hours, '08:01'), 'Present');
+  assert.equal(statusForTimeIn(hours, '08:30'), 'Present');
+  assert.equal(statusForTimeIn(hours, '08:31'), 'Late');
+  assert.equal(statusForTimeIn(hours, '16:00'), 'Late');
   assert.equal(statusForTimeIn({ startTime: '1:00 PM', absentCutoffTime: '08:30' }, '13:05'), 'Late');
   assert.equal(statusForTimeIn({}, '13:05'), 'Present');
 });

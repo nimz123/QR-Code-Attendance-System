@@ -2,6 +2,7 @@ import Avatar from "./Avatar";
 import { classLabel, subjectLabel } from "./shared";
 import { StudentAttendanceCalendar } from "./StudentAttendanceCalendar";
 import type { TeacherDashboardState } from "./useTeacherDashboard";
+import { formatTime } from '../../lib/dates';
 
 export default function ProfileModal({ state }: { state: TeacherDashboardState }) {
   const {
@@ -107,11 +108,11 @@ export default function ProfileModal({ state }: { state: TeacherDashboardState }
               <p>
                 Usual hours:{" "}
                 <strong>
-                  {selectedProfile.cls.startTime} - {selectedProfile.cls.endTime}
+                  {formatTime(selectedProfile.cls.startTime)} - {formatTime(selectedProfile.cls.endTime)}
                 </strong>
               </p>
               <p>
-                Absent after: <strong>{selectedProfile.cls.absentCutoffTime}</strong>
+                Late after: <strong>{formatTime(selectedProfile.cls.absentCutoffTime)}</strong>
               </p>
             </div>
           </>

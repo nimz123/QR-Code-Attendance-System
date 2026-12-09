@@ -2,6 +2,7 @@ import { Printer, Trash2, EyeOff, Eye } from "lucide-react";
 import Avatar from "./Avatar";
 import { classLabel, normalizeStrictAttendanceStatus, subjectLabel } from "./shared";
 import type { TeacherDashboardState } from "./useTeacherDashboard";
+import { formatTime } from '../../lib/dates';
 
 export default function StudentLogsTab({ state }: { state: TeacherDashboardState }) {
   const {
@@ -96,10 +97,10 @@ export default function StudentLogsTab({ state }: { state: TeacherDashboardState
                   <div className="flex flex-wrap items-center gap-2.5">
                     <div className="bg-[#070b14] border border-slate-800 rounded-lg px-3 py-1.5 text-[11px]">
                       <span className="text-slate-400">Time-In: </span>
-                      <strong className="text-white font-mono">{row.timeIn}</strong>
+                      <strong className="text-white font-mono">{formatTime(row.timeIn)}</strong>
                       <span className="mx-2 text-slate-600">|</span>
                       <span className="text-slate-400">Time-Out: </span>
-                      <strong className="text-white font-mono">{row.timeOut}</strong>
+                      <strong className="text-white font-mono">{formatTime(row.timeOut)}</strong>
                     </div>
 
                     <span
@@ -142,8 +143,8 @@ export default function StudentLogsTab({ state }: { state: TeacherDashboardState
                     <p className="text-slate-300">
                       Section: <strong>{row.cls.section.name}</strong> | Subject:{" "}
                       <strong>{subjectLabel(row.cls)}</strong> | Time-In:{" "}
-                      <strong className="font-mono">{row.timeIn}</strong> | Time-Out:{" "}
-                      <strong className="font-mono">{row.timeOut}</strong> | Status:{" "}
+                      <strong className="font-mono">{formatTime(row.timeIn)}</strong> | Time-Out:{" "}
+                      <strong className="font-mono">{formatTime(row.timeOut)}</strong> | Status:{" "}
                       <strong>{row.status}</strong> | Last Date: <strong>{row.lastDate}</strong>
                     </p>
                     {row.logs.length > 0 ? (
@@ -152,7 +153,7 @@ export default function StudentLogsTab({ state }: { state: TeacherDashboardState
                           <p key={lg.id} className="text-slate-400">
                             Log Type: <strong className="text-slate-200">Time {lg.type}</strong>{" "}
                             - Date: <strong className="text-slate-200">{lg.date || "-----"}</strong>{" "}
-                            - Time: <strong className="text-slate-200">{lg.time || "-----"}</strong>{" "}
+                            - Time: <strong className="text-slate-200">{formatTime(lg.time) || "-----"}</strong>{" "}
                             - Status:{" "}
                             <strong className="text-slate-200">
                               {normalizeStrictAttendanceStatus(lg.status)}

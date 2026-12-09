@@ -10,6 +10,7 @@ import ApprovalsTab from "./ApprovalsTab";
 import TabletTab from "./TabletTab";
 import RecordsTab from "./RecordsTab";
 import ProfileModal from "./ProfileModal";
+import { formatTime } from '../../lib/dates';
 
 export default function TeacherDashboard(props: TeacherDashboardProps) {
   const state = useTeacherDashboard(props);
@@ -60,7 +61,7 @@ export default function TeacherDashboard(props: TeacherDashboardProps) {
             {latePopupAlert.subjectName}
           </p>
           <p className="text-[11px] text-amber-300 font-semibold">
-            {latePopupAlert.date} • {latePopupAlert.time} — Status: LATE
+            {latePopupAlert.date} • {formatTime(latePopupAlert.time)} — Status: LATE
           </p>
         </div>
       )}
